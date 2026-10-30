@@ -8,13 +8,14 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from app.auth import create_token
+from app.config import Settings
 from app.cost import estimate
 from app.main import app
 from app.models import ChatSession, Message, RouteLog
 from app.routers import admin
 
 NOW = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
-STRONG, WEAK = "gemini-2.5-flash", "llama-3.1-8b-instant"
+STRONG, WEAK = Settings().gemini_strong_model, "llama-3.1-8b-instant"  # baseline follows config
 
 
 def _auth(role: str) -> dict[str, str]:

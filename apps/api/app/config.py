@@ -98,10 +98,10 @@ class Settings(BaseSettings):
     # LLM generation (app.llm): plain httpx against Gemini and Groq REST APIs.
     # strong: gemini_strong -> groq_strong -> weak chain; weak: groq_weak -> gemini_weak
     groq_api_key: str = ""
-    gemini_strong_model: str = "gemini-2.5-flash"
-    gemini_weak_model: str = "gemini-2.5-flash-lite"
-    groq_strong_model: str = "llama-3.3-70b-versatile"
-    groq_weak_model: str = "llama-3.1-8b-instant"
+    gemini_strong_model: str = "gemini-3.6-flash"
+    gemini_weak_model: str = "gemini-3.5-flash-lite"
+    groq_strong_model: str = "openai/gpt-oss-120b"
+    groq_weak_model: str = "openai/gpt-oss-20b"
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     groq_base_url: str = "https://api.groq.com/openai/v1"
     llm_connect_timeout_seconds: float = 5.0

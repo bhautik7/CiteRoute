@@ -52,6 +52,11 @@ if [ "$#" -eq 0 ]; then
 fi
 
 if [ "$1" != supervisord ]; then
+  # one-off commands (seed_demo, ...) record metrics too: make sure the directory exists,
+  # without clearing it (a running API/worker may share it)
+  if [ -n "${PROMETHEUS_MULTIPROC_DIR:-}" ]; then
+    mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
+  fi
   exec "$@"
 fi
 
