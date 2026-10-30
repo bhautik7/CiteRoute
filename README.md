@@ -131,6 +131,61 @@ step. `--live` runs give the real embedding/reranker numbers.
   it is unset. GitHub runs cron jobs on a best-effort basis and disables scheduled
   workflows in repositories with no activity for 60 days.
 
+### Observability (traces and logs)
+
+Tracing uses OpenTelemetry and is **off unless an OTLP endpoint is configured**, so
+development and tests need no collector. The `OTEL_*` variables are read from the process
+environment, not by the settings loader, so export them (for example
+`set -a; . ./.env; set +a`) or set them in the hosting platform.
+
+- **What is traced.** API (`docairag-api`): every request except `/healthz*` (FastAPI),
+  outgoing httpx calls (Gemini, Groq, Cohere, Qdrant), SQLAlchemy queries, the API's Redis
+  client, and Celery publishes. A chat request also gets one span per RAG stage:
+  `rag.retrieve` (with `rag.rewrite` and `rag.rerank` inside it), `rag.route` and
+  `rag.generate`, which ends when the model stream ends, fails (error status) or the client
+  disconnects. Span attributes are counts, sizes, tiers, model names and flags. They never
+  hold question or document text or keys, and exception messages are not recorded (only
+  the exception type). Worker (`docairag-worker`): the API adds a W3C `traceparent` to each
+  task's message headers, so the ingestion task span is a child of the upload request's
+  trace. Web (`docairag-web`): `apps/web/instrumentation.ts` registers `@vercel/otel` for
+  server-side spans with the same variables, and loads nothing when they are unset.
+- **Exporting.** OTLP over HTTP/protobuf, configured by the standard variables. A local
+  collector (for example the Grafana Alloy or OpenTelemetry Collector container, which the
+  local stack does not include yet) listens on port 4318:
+
+  ```bash
+  OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+  ```
+
+  For Grafana Cloud, use the stack's OTLP endpoint and an access-policy token with the
+  `traces:write` scope (Grafana Cloud portal > your stack > OpenTelemetry > Configure). The
+  header is Basic auth over `<instance id>:<token>`, base64-encoded, with the space
+  URL-encoded:
+
+  ```bash
+  OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp-gateway-<zone>.grafana.net/otlp
+  OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20<base64 of instanceId:token>
+  ```
+
+  The headers value is a secret: it is never logged, so keep it in the platform's secret
+  store. `OTEL_TRACES_SAMPLER_ARG` (default `1.0`) sets the fraction of new traces kept. The
+  sampler is parent-based, so a trace is kept or dropped as a whole. `OTEL_SDK_DISABLED=true`
+  turns tracing off. A slow or unreachable collector never blocks requests: spans wait in a
+  bounded in-memory queue (2048 spans, `OTEL_BSP_MAX_QUEUE_SIZE`; new spans are dropped when
+  it is full) and are exported by a background thread with a 5 s request timeout
+  (`OTEL_EXPORTER_OTLP_TIMEOUT`) and a 10 s deadline per batch (`OTEL_BSP_EXPORT_TIMEOUT`).
+- **Logs.** The API and the worker write one JSON object per line to stderr: `ts`, `level`,
+  `logger`, `message`, `service`, and `trace_id`/`span_id` for lines written while a
+  request or task is traced (search the trace id in Grafana to jump between logs and
+  traces). Uvicorn's access and error lines go through the same handler, once each. Bearer
+  and Basic credentials and `key=`/`token=`/`password=` values are masked as a safety net,
+  and httpx's per-request INFO lines (full URLs) are off. `LOG_LEVEL` sets the level
+  (default `INFO`). Tests keep pytest's own log capture.
+- **Web Vitals.** `components/WebVitals.tsx` reports TTFB, FCP, LCP, CLS and INP. In
+  development they are logged to the browser console. In production they are sent only when
+  `NEXT_PUBLIC_VITALS_URL` is set at build time, as one small JSON `sendBeacon` per metric
+  with the page path.
+
 Requires Docker. See `docs/superpowers/specs/` for the design.
 
 If host port 5432 is taken by a local Postgres, set `POSTGRES_PORT` (e.g. `POSTGRES_PORT=55432 make up`) and adjust `DATABASE_URL`.

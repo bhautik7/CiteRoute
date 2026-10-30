@@ -22,6 +22,7 @@ import redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry
 
+from app import telemetry
 from app.config import Settings, get_settings
 
 log = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ def build_client(settings: Settings) -> RedisLike | None:
         socket_connect_timeout=settings.redis_connect_timeout_seconds,
         retry=Retry(NoBackoff(), 1),
     )
+    telemetry.instrument_redis_client(client)  # this client only (not Celery's broker)
     return cast(RedisLike, client)
 
 

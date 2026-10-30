@@ -24,14 +24,26 @@ traffic (worker heartbeat events every 2 s, startup sync, peer gossip) only help
 multi-worker clusters. Start the worker with them off (see ``WORKER_ARGS`` and the README):
 
     celery -A app.worker.celery_app worker --without-gossip --without-mingle --without-heartbeat
+
+Observability: the worker logs JSON lines (``app.logging_config``; handling Celery's
+``setup_logging`` signal also stops Celery from replacing the root handlers) and, when
+an OTLP endpoint is configured, sets up tracing in every worker process after the fork
+(``worker_process_init``, sent by the prefork and solo pools). The Celery instrumentation
+extracts the ``traceparent`` header the API injected on publish, so each task span is a
+child of the request that enqueued it.
 """
 
-from celery import Celery
+from typing import Any
 
+from celery import Celery, signals
+
+from app import telemetry
 from app.config import get_settings
+from app.logging_config import configure_logging
 
 # Command-line switches the worker should be started with (see module docstring).
 WORKER_ARGS = ("--without-gossip", "--without-mingle", "--without-heartbeat")
+SERVICE_NAME = "docairag-worker"
 
 _settings = get_settings()
 
@@ -58,3 +70,14 @@ celery_app.conf.update(
     worker_send_task_events=False,
     task_send_sent_event=False,
 )
+
+
+@signals.setup_logging.connect
+def _setup_worker_logging(**_: Any) -> None:
+    configure_logging(SERVICE_NAME)
+
+
+@signals.worker_process_init.connect
+def _setup_worker_telemetry(**_: Any) -> None:
+    # after the fork: the span processor's export thread must start in the child
+    telemetry.setup_telemetry(SERVICE_NAME)
