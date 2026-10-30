@@ -4,7 +4,8 @@ API_IMAGE := docairag-api-dev
 API_RUN := docker run --rm -v $(CURDIR)/apps/api:/app -w /app \
 	-v $(CURDIR)/docs/demo-corpus:/demo-corpus:ro -e DEMO_CORPUS_DIR=/demo-corpus $(API_IMAGE)
 
-.PHONY: up down up-obs down-obs validate-infra api-image test lint eval seed-demo
+.PHONY: up down up-obs down-obs validate-infra api-image test lint eval seed-demo prod-image \
+	space-tree api-lock
 
 up:
 	$(COMPOSE) up -d
@@ -51,3 +52,24 @@ eval: api-image
 seed-demo:
 	set -a; [ ! -f .env ] || . ./.env; set +a; \
 	cd apps/api && python -m scripts.seed_demo --corpus $(CURDIR)/docs/demo-corpus
+
+# Production image (apps/api/Dockerfile; API + Celery worker under supervisord, port 7860).
+# Built from the repo root; docs/deploy.md covers running it and the Space deployment.
+PROD_IMAGE := docairag-api
+prod-image:
+	docker build -t $(PROD_IMAGE) -f apps/api/Dockerfile .
+
+# The Hugging Face Space repository contents (what the Deploy workflow pushes), in SPACE_DIR.
+SPACE_DIR ?= build/hf-space
+space-tree:
+	rm -rf $(SPACE_DIR) && infra/hf-space/assemble.sh $(SPACE_DIR)
+
+# Re-pin apps/api/requirements.lock (the production image's constraints) after changing
+# runtime dependencies in apps/api/pyproject.toml.
+api-lock:
+	docker run --rm -v $(CURDIR)/apps/api:/src:ro python:3.12-slim-trixie sh -c '\
+	  python -c "import tomllib; print(\"\\n\".join(tomllib.load(open(\"/src/pyproject.toml\", \"rb\"))[\"project\"][\"dependencies\"] + [\"supervisor\"]))" > /tmp/reqs.txt && \
+	  pip install -q --root-user-action=ignore -r /tmp/reqs.txt >&2 && \
+	  pip freeze --exclude pip --exclude setuptools --exclude wheel' > apps/api/requirements.lock.new
+	{ sed -n '/^#/p' apps/api/requirements.lock; cat apps/api/requirements.lock.new; } > apps/api/requirements.lock.tmp
+	mv apps/api/requirements.lock.tmp apps/api/requirements.lock && rm apps/api/requirements.lock.new

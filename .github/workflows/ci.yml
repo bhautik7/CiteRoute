@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+    # release tags run CI too; the Deploy workflow deploys a tag once its CI run is green
+    tags: ["v*"]
 
 jobs:
   api-lint:
@@ -69,6 +71,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -f apps/api/Dockerfile.dev apps/api
+      # The production image, built from the Hugging Face Space tree exactly as the Space
+      # builds it (infra/hf-space/assemble.sh; docs/deploy.md).
+      - name: Build production image (Space tree)
+        run: |
+          infra/hf-space/assemble.sh "$RUNNER_TEMP/hf-space"
+          docker build -t docairag-api "$RUNNER_TEMP/hf-space"
+          docker image ls docairag-api
+      - name: Check entrypoint, supervisord config and baked tokenizer
+        run: |
+          sh -n infra/docker-entrypoint.sh
+          docker run --rm --entrypoint python docairag-api -c "from supervisor.options import ServerOptions; o = ServerOptions(); o.realize(['-c', '/home/user/supervisor/supervisord.conf']); print(sorted(p.name for p in o.process_group_configs))"
+          # offline: the cl100k_base vocabulary must come from the image
+          docker run --rm --network none docairag-api python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
+          docker run --rm docairag-api alembic heads
+      # API and worker start under supervisord as uid 1000 and /healthz answers. No data
+      # services: /healthz touches none, and the worker keeps retrying the broker.
+      - name: Smoke test production image
+        run: |
+          docker run -d --name api -p 127.0.0.1:7860:7860 \
+            -e JWT_SECRET="ci-$(openssl rand -hex 16)" -e OWNER_PASSWORD="ci-$(openssl rand -hex 16)" \
+            -e METRICS_TOKEN="$(openssl rand -hex 32)" -e REDIS_URL=redis://127.0.0.1:1/0 \
+            docairag-api
+          ok=
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:7860/healthz; then ok=1; break; fi
+            sleep 2
+          done
+          docker logs api 2>&1 | tail -n 40
+          test -n "$ok"
+          test "$(docker exec api id -u)" = 1000
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7860/metrics)" = 401
+          docker stop -t 75 api
 
   web-lint:
     runs-on: ubuntu-latest

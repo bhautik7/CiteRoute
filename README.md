@@ -1,13 +1,62 @@
 # DocAIRAG
 
-Document Q&A with retrieval-augmented generation.
+Document Q&A with retrieval-augmented generation: hybrid retrieval, reranking, cost-aware
+model routing and cited, streamed answers, deployed on free tiers with production-style
+operations (OpenTelemetry, Prometheus metrics, SLOs, alerts and runbooks).
+
+**Live demo:** _coming soon (Vercel URL to be added after the first production deploy)_
+
+## Architecture
+
+```mermaid
+flowchart LR
+  browser([Browser]) --> web["Vercel<br/>Next.js web app"]
+  browser -- "REST + SSE chat" --> api
+  web --> api
+  subgraph space["Hugging Face Space (Docker, supervisord)"]
+    api["uvicorn<br/>FastAPI API"]
+    worker["Celery<br/>ingestion worker"]
+  end
+  api --> neon[("Neon<br/>Postgres")]
+  api --> qdrant[("Qdrant Cloud<br/>vectors")]
+  api --> upstash[("Upstash<br/>Redis")]
+  api --> r2[("Cloudflare R2<br/>documents")]
+  api --> llm["Gemini / Groq / Cohere"]
+  upstash -- tasks --> worker
+  worker --> neon
+  worker --> qdrant
+  worker --> r2
+  worker --> llm
+  api -. "OTLP traces" .-> grafana["Grafana Cloud<br/>Tempo, Prometheus, alerts"]
+  worker -. "OTLP traces" .-> grafana
+  web -. "OTLP traces" .-> grafana
+  grafana -. "scrapes /metrics" .-> api
+```
+
+The browser loads the Next.js app from Vercel and calls the API on the Space directly
+(bearer token, CORS). The API and the Celery worker share one container; uploads are
+queued through Upstash and ingested by the worker, whose metrics are merged into the
+API's `/metrics`. Deployment, provisioning and every setting: [docs/deploy.md](docs/deploy.md).
+
+## Results
+
+Offline retrieval and routing eval over the demo corpus (39 labelled questions; details
+and caveats in [Evaluation](#evaluation)):
+
+| metric | value |
+| --- | --- |
+| hit-rate@1 / @3 / @6 | 0.769 / 0.974 / 1.000 |
+| MRR@6 | 0.872 |
+| strong-tier share | 33.3% (13 of 39) |
+| est. cost saved vs all-strong | 61.6% |
+| router vs labels | simple kept weak 26/26; complex sent strong 13/13 (in-sample) |
 
 ## Layout
 
-- `apps/api` - FastAPI backend (Python 3.12)
+- `apps/api` - FastAPI backend (Python 3.12); `Dockerfile` is the production image (API + worker under supervisord), `Dockerfile.dev` the test/lint image
 - `apps/web` - Next.js frontend (TypeScript, Tailwind)
-- `infra` - local docker compose (Qdrant, Redis, Postgres; observability stack behind the `obs` profile), Prometheus/Grafana/OTel configs, alert rules and dashboards
-- `docs` - SLOs (`slos.md`), runbooks (`runbooks/`), postmortem template and incidents
+- `infra` - local docker compose (Qdrant, Redis, Postgres; observability stack behind the `obs` profile), Prometheus/Grafana/OTel configs, alert rules and dashboards, supervisord config and entrypoint, Hugging Face Space files (`hf-space/`)
+- `docs` - deployment (`deploy.md`), SLOs (`slos.md`), runbooks (`runbooks/`), postmortem template and incidents
 
 ## Development
 
@@ -129,7 +178,8 @@ step. `--live` runs give the real embedding/reranker numbers.
   `CELERY_BROKER_POLLING_INTERVAL_SECONDS` (default 30; one `BRPOP` per interval when idle),
   ignores results and has remote control and events off. See the docstring in
   `apps/api/app/worker/celery_app.py`. Start the worker with:
-  `celery -A app.worker.celery_app worker --concurrency 1 --without-gossip --without-mingle --without-heartbeat`.
+  `celery -A app.worker.celery_app worker --concurrency 1 --without-gossip --without-mingle --without-heartbeat`
+  (the production image does this under supervisord: `infra/supervisord.conf`).
 - **Health.** `GET /healthz` is liveness and touches nothing. `GET /healthz/deep` checks
   Postgres, Qdrant and Redis, each with a 2 s timeout, and returns
   `{"status": "ok" | "degraded" | "down", "dependencies": {...}}`. The status is `down`
@@ -236,11 +286,10 @@ text, document, session or workspace ids, user subjects, client IPs or error mes
   then writes its values to memory-mapped files in that directory, and the API's
   `/metrics` merges them, so one scrape target covers the API and the worker (ingest
   duration and failures). The directory must exist and be empty before either process
-  starts, so clear it in the container's start command:
-
-  ```bash
-  rm -rf /tmp/prometheus && mkdir -p /tmp/prometheus   # then exec supervisord
-  ```
+  starts. The production image does all of this: it sets
+  `PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus`, `infra/supervisord.conf` passes it to both
+  programs, and `infra/docker-entrypoint.sh` recreates the directory empty before
+  supervisord starts.
 
   This is `prometheus_client`'s multiprocess mode. It was chosen over a second HTTP port
   on the worker because a Space exposes one port, and over deriving ingest metrics from
@@ -372,6 +421,13 @@ appear only when the API and the worker share `PROMETHEUS_MULTIPROC_DIR` (see ab
 
 The Alloy snippet and the Grafana Cloud steps follow Grafana's documented interfaces but
 have not been run against a live stack from this repository.
+
+### Deployment
+
+[docs/deploy.md](docs/deploy.md) covers the production image (`make prod-image`), the
+Deploy workflow (Hugging Face Space for the API and worker, Vercel for the web app, gated
+on green CI), the provisioning checklist for every free-tier service, seeding and smoke
+tests, and the full environment-variable reference.
 
 Requires Docker. See `docs/superpowers/specs/` for the design.
 

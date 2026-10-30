@@ -1,0 +1,17 @@
+# Build context for the production image (apps/api/Dockerfile, built from the repo root
+# and, with the same layout, in the Hugging Face Space). Whitelist: only what the image
+# copies is sent. Keep in sync with the COPY lines and infra/hf-space/assemble.sh.
+*
+!apps/api/pyproject.toml
+!apps/api/requirements.lock
+!apps/api/alembic.ini
+!apps/api/alembic
+!apps/api/app
+!apps/api/scripts
+!docs/demo-corpus
+!infra/supervisord.conf
+!infra/supervisor_fatal_listener.py
+!infra/docker-entrypoint.sh
+**/__pycache__
+**/*.pyc
+**/.DS_Store
