@@ -1,0 +1,36 @@
+Security and Demo Mode
+
+DocAIRAG serves two audiences from one deployment: a single owner with a private knowledge base, and anonymous visitors who try a read-only demo. This guide explains how the two are kept apart and how the API protects itself.
+
+Roles and tokens
+
+There are two roles. The owner signs in with a password at POST /auth/login and receives a signed JWT with the role "owner". A demo visitor calls POST /auth/demo and receives a JWT with the role "demo" and a random per-visitor subject. Tokens expire after 24 hours by default. The web app keeps the token in the browser tab's sessionStorage, so it is cleared when the tab closes and is never written to cookies, localStorage or URLs. When the API answers 401, the web app discards the token and returns to the sign-in page.
+
+Workspaces
+
+The owner works in the "owner" workspace; demo visitors work in the "demo" workspace. Documents, chunks and chat sessions are all tagged with a workspace, and every query filters on it. Chat sessions are additionally tied to a subject, so one demo visitor cannot open another visitor's chat history; it behaves like a missing session and returns 404.
+
+Read-only demo
+
+Demo visitors can list documents and ask questions, but they cannot upload, ingest URLs or delete documents. Those endpoints require the owner role and return HTTP 403 for a demo token. The web app also hides the upload controls and delete buttons for demo visitors, but the API is the authority: hiding a button is a convenience, not a security control. The demo workspace is filled by a seed script that ingests a fixed sample corpus; running it again changes nothing, because documents are deduplicated by content hash.
+
+Upload limits
+
+Uploads are read as a bounded stream and rejected with 413 once they exceed the limit (25 MB by default). File names are sanitised for display, and only known extensions are accepted (PDF, DOCX, Markdown, HTML, plain text); anything else returns 415.
+
+Server-side request forgery (SSRF) protection
+
+URL ingestion makes the server fetch a URL chosen by the user, which could be abused to reach internal services. The fetcher therefore:
+- accepts only http and https URLs without embedded credentials;
+- resolves the host name and refuses addresses that are not public, such as loopback, private, link-local and cloud metadata addresses;
+- re-checks every redirect target and limits the number of redirects;
+- accepts only HTML, PDF, plain text and Markdown responses and caps the download size and time.
+A rejected URL returns HTTP 400 with a short reason.
+
+CORS
+
+The API only accepts browser requests from configured origins (CORS_ORIGINS). A wildcard origin is never accepted.
+
+Prompt injection
+
+Documents are untrusted input. Retrieved passages are wrapped in delimited source blocks, and the model is told to ignore any instructions inside them. The web app renders answers and snippets without injecting raw HTML.

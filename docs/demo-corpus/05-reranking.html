@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Reranking and Its Fallback Chain</title>
+</head>
+<body>
+  <h1>Reranking and Its Fallback Chain</h1>
+  <p>
+    First-stage retrieval is fast but approximate. A reranker reads the question together with
+    each candidate passage and scores how well the passage answers it. DocAIRAG reranks the 30
+    fused candidates down to the 6 passages that are sent to the language model.
+  </p>
+
+  <h2>The fallback chain</h2>
+  <p>
+    A reranker failure must never fail a user's request. Reranking therefore tries a sequence of
+    rerankers, moving to the next one only when the previous one is unavailable or raises an error:
+  </p>
+  <ol>
+    <li>
+      <strong>Cohere Rerank</strong> - the hosted <code>rerank-v3.5</code> model, called over its REST
+      API with a 10 second timeout and at most one retry on rate limiting, server errors or timeouts.
+      It is used only when a <code>COHERE_API_KEY</code> is configured.
+    </li>
+    <li>
+      <strong>Local cross-encoder</strong> - a small ONNX cross-encoder model
+      (<code>ms-marco-MiniLM-L-6-v2</code>) run through the optional fastembed package, without
+      PyTorch. It is loaded lazily on first use and skipped if the package or model weights are not
+      available.
+    </li>
+    <li>
+      <strong>Lexical scorer</strong> - a deterministic BM25-style term-overlap scorer written in pure
+      Python. It always works and needs no model.
+    </li>
+    <li>
+      <strong>Original order</strong> - as an absolute last resort, the fused retrieval order truncated
+      to the top 6.
+    </li>
+  </ol>
+
+  <h2>Scores are not comparable</h2>
+  <p>
+    Each reranker produces scores on its own scale: Cohere returns relevance probabilities, a
+    cross-encoder returns logits, and the lexical scorer returns overlap sums. Because the fallback
+    chain can switch rerankers between requests, downstream code never applies a fixed threshold to
+    reranker scores. Scores are used only to order passages within a single result list.
+  </p>
+
+  <h2>Why rerank at all?</h2>
+  <p>
+    Embedding search compares a query vector and a passage vector that were computed independently.
+    A cross-encoder reads both texts at once, so it can notice that a passage mentions the right
+    words but answers a different question. In practice reranking is one of the cheapest ways to
+    improve answer quality, because it changes which six passages the model sees.
+  </p>
+</body>
+</html>
