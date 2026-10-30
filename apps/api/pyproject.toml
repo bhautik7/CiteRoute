@@ -20,6 +20,7 @@ dependencies = [
   "tiktoken>=0.8",
   "celery[redis]>=5.4",
   "boto3>=1.35",
+  "qdrant-client>=1.12",
 ]
 
 [project.optional-dependencies]
@@ -42,6 +43,10 @@ include = ["app*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+filterwarnings = [
+  # in-memory Qdrant ignores payload indexes; the server honours them
+  "ignore:Payload indexes have no effect in the local Qdrant:UserWarning",
+]
 
 [tool.ruff]
 line-length = 100
