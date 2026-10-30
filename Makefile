@@ -4,7 +4,7 @@ API_IMAGE := docairag-api-dev
 API_RUN := docker run --rm -v $(CURDIR)/apps/api:/app -w /app \
 	-v $(CURDIR)/docs/demo-corpus:/demo-corpus:ro -e DEMO_CORPUS_DIR=/demo-corpus $(API_IMAGE)
 
-.PHONY: up down api-image test lint seed-demo
+.PHONY: up down api-image test lint eval seed-demo
 
 up:
 	$(COMPOSE) up -d
@@ -19,7 +19,13 @@ test: api-image
 	$(API_RUN) pytest
 
 lint: api-image
-	$(API_RUN) sh -c "ruff check . && ruff format --check . && mypy app"
+	$(API_RUN) sh -c "ruff check . && ruff format --check . && mypy app eval"
+
+# Offline retrieval + routing eval over docs/demo-corpus and apps/api/eval/golden.jsonl
+# (no keys, no network). Fails below the gate; see README "Evaluation".
+EVAL_GATE := --min-hit-rate 0.9 --min-mrr 0.75
+eval: api-image
+	$(API_RUN) python -m eval.run_eval $(EVAL_GATE)
 
 # Ingest docs/demo-corpus into the read-only `demo` workspace (idempotent). Runs on the
 # host against the services configured in .env (Postgres with migrations applied, Qdrant,

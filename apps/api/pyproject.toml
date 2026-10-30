@@ -60,7 +60,7 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["app", "tests"]
+files = ["app", "eval", "tests"]
 exclude = ["alembic/"]
 
 [tool.ruff.lint.isort]

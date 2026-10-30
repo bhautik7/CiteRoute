@@ -21,7 +21,7 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
-      - run: mypy app
+      - run: mypy app eval
 
   api-test:
     runs-on: ubuntu-latest
@@ -41,6 +41,12 @@ jobs:
         env:
           TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken-cache
       - run: pytest
+        env:
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken-cache
+      # Retrieval/routing eval gate over the demo corpus (offline embedder, no keys).
+      # Keep the thresholds in sync with EVAL_GATE in the Makefile.
+      - name: Eval gate
+        run: python -m eval.run_eval --min-hit-rate 0.9 --min-mrr 0.75
         env:
           TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken-cache
 
