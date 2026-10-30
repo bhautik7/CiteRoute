@@ -15,3 +15,4 @@ build/
 *.egg-info/
 coverage/
 .DS_Store
+apps/api/data/
