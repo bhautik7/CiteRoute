@@ -24,6 +24,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# local cross-encoder reranker fallback (ONNX, no torch); optional, lexical scorer otherwise
+rerank-local = ["fastembed>=0.4"]
 dev = [
   "pytest>=8.0",
   "celery-types>=0.22",
