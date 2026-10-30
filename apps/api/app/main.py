@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app import metrics, telemetry
 from app.config import Settings, get_settings
 from app.logging_config import configure_logging
-from app.routers import auth, chat, documents, health
+from app.routers import admin, auth, chat, documents, health
 
 SERVICE_NAME = "docairag-api"
 
@@ -40,6 +40,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(auth.router)
     application.include_router(documents.router)
     application.include_router(chat.router)
+    application.include_router(admin.router)
     telemetry.instrument_app(application)
     return application
 
