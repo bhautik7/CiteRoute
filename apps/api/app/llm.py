@@ -47,6 +47,12 @@ RECITATION and other abnormal endings) are on the returned stream -- per call, n
 state. Providers report the finish reason by yielding a ``Finish`` marker, which the
 client consumes; callers only ever receive text.
 
+Metrics (``app.metrics``): every failed attempt counts in ``llm_errors_total{provider,
+kind}`` (``ProviderError.kind``: rate_limited, server_error, auth, client_error, timeout,
+transport, invalid_response, chaos; never the message); moving past a failed or
+circuit-open target to a next one counts in ``llm_fallbacks_total{tier}``;
+``circuit_states()`` feeds the ``llm_circuit_open{provider}`` gauge at scrape time.
+
 Chaos: ``CHAOS_LLM_FAIL_RATE`` (0..1) fails that fraction of attempts with a synthetic
 retryable 503 before the provider is called (fault-injection tests).
 
@@ -67,6 +73,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from app import metrics
 from app.config import Settings, get_settings
 
 log = logging.getLogger(__name__)
@@ -94,6 +101,7 @@ class ProviderError(RuntimeError):
         retry_after: float | None = None,
         retryable: bool | None = None,
         health: bool | None = None,
+        kind: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -102,6 +110,8 @@ class ProviderError(RuntimeError):
         self.retryable = (
             retryable if retryable is not None else status is None or status in RETRYABLE_STATUS
         )
+        # bounded label for llm_errors_total{kind}; never the message
+        self.kind = kind or _error_kind(status, self.retryable)
         # Does this say the provider is unhealthy (counts toward its circuit breaker)?
         # 429/5xx/timeouts/transport/401/403 do; caller-caused errors (400, 404, 413, 422,
         # blocked prompt, malformed event) do not.
@@ -114,11 +124,21 @@ class ProviderError(RuntimeError):
         self.health = health
 
 
+def _error_kind(status: int | None, retryable: bool) -> str:
+    if status == 429:
+        return "rate_limited"
+    if status in AUTH_STATUS:
+        return "auth"
+    if status is not None:
+        return "server_error" if status >= 500 or status in RETRYABLE_STATUS else "client_error"
+    return "transport" if retryable else "invalid_response"
+
+
 class DeadlineExceeded(ProviderError):
     """LLM_TOTAL_TIMEOUT_SECONDS passed before any target produced a first token."""
 
     def __init__(self, last: ProviderError | None) -> None:
-        super().__init__("deadline exceeded", retryable=False, health=False)
+        super().__init__("deadline exceeded", retryable=False, health=False, kind="deadline")
         self.last = last
 
 
@@ -296,7 +316,7 @@ class _HTTPProvider:
                 async for data in iter_sse_data(resp.aiter_lines()):
                     yield data
         except httpx.TimeoutException:
-            raise ProviderError(f"{self.name} request timed out") from None
+            raise ProviderError(f"{self.name} request timed out", kind="timeout") from None
         except httpx.HTTPError as exc:
             # type only: httpx messages can embed the request URL
             raise ProviderError(f"{self.name} transport error: {type(exc).__name__}") from None
@@ -494,6 +514,10 @@ class LLMClient:
             for name in self._providers
         }
 
+    def circuit_states(self) -> dict[str, bool]:
+        """Provider -> True while its circuit breaker is open (``llm_circuit_open``)."""
+        return {name: not breaker.allow() for name, breaker in self._breakers.items()}
+
     def stream(self, tier: str, messages: list[Message]) -> LLMStream:
         chain = self._chains.get(tier)
         if chain is None:
@@ -504,7 +528,8 @@ class LLMClient:
         self, out: LLMStream, chain: list[Target], messages: list[Message]
     ) -> AsyncGenerator[str, None]:
         deadline = self._clock() + self._total_timeout
-        for target in chain:
+        for index, target in enumerate(chain):
+            has_next = index + 1 < len(chain)
             provider = self._providers.get(target.provider)
             if provider is None or not provider.available:
                 out.attempts.append(Attempt(target.provider, target.model, "not configured"))
@@ -512,6 +537,8 @@ class LLMClient:
             breaker = self._breakers[target.provider]
             if not breaker.allow():
                 out.attempts.append(Attempt(target.provider, target.model, "circuit open"))
+                if has_next:
+                    metrics.record_llm_fallback(out.tier)
                 continue
             opened = await self._open(target, provider, messages, out, deadline)
             if isinstance(opened, ProviderError):
@@ -520,6 +547,8 @@ class LLMClient:
                     breaker.record_failure(failure.status)
                 if isinstance(opened, DeadlineExceeded):
                     break
+                if has_next:
+                    metrics.record_llm_fallback(out.tier)
                 continue
             it, first = opened
             out.served_by = target
@@ -532,6 +561,7 @@ class LLMClient:
                         token = await self._next_text(it, self._idle_timeout, out)
                     except Exception as exc:
                         err = _as_provider_error(exc, "stream stalled")
+                        metrics.record_llm_error(target.provider, err.kind)
                         if err.health:
                             breaker.record_failure(err.status)
                         out.attempts.append(
@@ -595,7 +625,7 @@ class LLMClient:
             first: str | None = None
             try:
                 if self._chaos_rate > 0 and self._rng() < self._chaos_rate:
-                    raise ProviderError("chaos: injected failure", status=503)
+                    raise ProviderError("chaos: injected failure", status=503, kind="chaos")
                 it = provider.stream(target.model, messages)
                 first = await self._next_text(it, min(self._first_token_timeout, remaining), out)
             except Exception as exc:
@@ -605,6 +635,7 @@ class LLMClient:
                     return it, first
                 err = ProviderError("empty response", retryable=False)
             out.finish_reason = None  # only the serving target's reason counts
+            metrics.record_llm_error(target.provider, err.kind)
             if it is not None:
                 await _aclose(it)
             out.attempts.append(Attempt(target.provider, target.model, str(err)))
@@ -628,7 +659,7 @@ def _as_provider_error(exc: Exception, timeout_message: str) -> ProviderError:
     if isinstance(exc, ProviderError):
         return exc
     if isinstance(exc, TimeoutError):
-        return ProviderError(timeout_message)
+        return ProviderError(timeout_message, kind="timeout")
     # type only: arbitrary exception text could carry request details
     return ProviderError(f"unexpected {type(exc).__name__}", retryable=False)
 

@@ -40,6 +40,8 @@ class RedisLike(Protocol):
 
     def ping(self) -> Any: ...
 
+    def llen(self, name: str) -> Any: ...
+
 
 def build_client(settings: Settings) -> RedisLike | None:
     """A lazily-connecting client for ``REDIS_URL``; ``None`` when it is unset."""

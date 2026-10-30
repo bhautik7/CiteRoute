@@ -34,6 +34,8 @@ dependencies = [
   "greenlet>=3.1",
   "opentelemetry-instrumentation-redis>=0.66b0,<0.67",
   "opentelemetry-instrumentation-celery>=0.66b0,<0.67",
+  # Prometheus metrics (/metrics); multiprocess mode shares API + worker values on disk
+  "prometheus-client>=0.21,<1",
 ]
 
 [project.optional-dependencies]

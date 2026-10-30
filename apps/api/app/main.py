@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app import telemetry
+from app import metrics, telemetry
 from app.config import Settings, get_settings
 from app.logging_config import configure_logging
 from app.routers import auth, chat, documents, health
@@ -33,7 +33,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["Authorization", "Content-Type"],
         expose_headers=["X-Session-Id"],
     )
+    # outermost user middleware: times every response, CORS preflights included
+    application.add_middleware(metrics.MetricsMiddleware)
     application.include_router(health.router)
+    application.include_router(metrics.router)
     application.include_router(auth.router)
     application.include_router(documents.router)
     application.include_router(chat.router)

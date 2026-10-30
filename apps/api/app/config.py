@@ -3,6 +3,7 @@ from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PLACEHOLDER_SECRETS = {"", "changeme", "change-me", "secret", "your-secret-here"}
+MIN_METRICS_TOKEN_CHARS = 16
 
 
 class Settings(BaseSettings):
@@ -116,6 +117,12 @@ class Settings(BaseSettings):
     llm_breaker_auth_cooldown_seconds: float = 600.0  # after 401/403
     chaos_llm_fail_rate: float = 0.0  # fault injection (Task 17); 0.0 disables
 
+    # Prometheus /metrics (app.metrics). With a token, "Authorization: Bearer <token>" is
+    # required; without one only loopback clients in a dev/test APP_ENV may scrape.
+    metrics_enabled: bool = True
+    metrics_token: str = ""
+    metrics_queue_depth_cache_seconds: float = 30.0  # one Redis LLEN per window at most
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip() and o.strip() != "*"]
@@ -136,6 +143,11 @@ class Settings(BaseSettings):
             raise RuntimeError("JWT_SECRET is unset or a placeholder; set a strong secret")
         if self.owner_password.strip().lower() in PLACEHOLDER_SECRETS:
             raise RuntimeError("OWNER_PASSWORD is unset or a placeholder; set a real password")
+        token = self.metrics_token.strip()
+        if token and (len(token) < MIN_METRICS_TOKEN_CHARS or token.lower() in PLACEHOLDER_SECRETS):
+            raise RuntimeError(
+                f"METRICS_TOKEN is too short; use at least {MIN_METRICS_TOKEN_CHARS} random chars"
+            )
 
 
 @lru_cache

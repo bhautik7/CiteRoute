@@ -14,7 +14,7 @@ of the caller's ``rag.retrieve``); attributes are flags and counts, never query 
 import logging
 from collections.abc import Callable
 
-from app import cache, embeddings, sparse, vectorstore
+from app import cache, embeddings, metrics, sparse, vectorstore
 from app.config import get_settings
 from app.embeddings import EmbeddingError
 from app.models import Message
@@ -59,6 +59,7 @@ class Retriever:
             dense = cache.cached_query_embedding(embeddings.get_embedder(), search_query)
         except EmbeddingError as exc:
             log.warning("embedding failed (%s); sparse-only search", type(exc).__name__)
+            metrics.record_degraded("sparse_only")
             dense = None
         hits = vectorstore.get_vector_store().search(
             dense, sparse.encode(search_query), workspace, limit=self._candidates

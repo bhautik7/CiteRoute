@@ -17,7 +17,7 @@ import hashlib
 import logging
 import struct
 
-from app import redis_client
+from app import metrics, redis_client
 from app.config import get_settings
 from app.embeddings import Embedder
 from app.redis_client import RedisGuard, RedisLike
@@ -25,6 +25,7 @@ from app.redis_client import RedisGuard, RedisLike
 log = logging.getLogger(__name__)
 
 EMBEDDING_PREFIX = "emb:v1"
+METRICS_NAME = "query_embedding"  # cache_hits_total / cache_misses_total label
 
 
 class Cache:
@@ -89,8 +90,11 @@ def cached_query_embedding(
     if raw is not None:
         vector = decode_vector(raw, embedder.dim)
         if vector is not None:
+            metrics.record_cache(METRICS_NAME, hit=True)
             return vector
         log.warning("ignoring malformed cached query embedding")
+    # a miss also when Redis is unset or down (the guard answers None)
+    metrics.record_cache(METRICS_NAME, hit=False)
     vector = embedder.embed_query(text)
     store.set(key, encode_vector(vector), ttl)
     return vector
