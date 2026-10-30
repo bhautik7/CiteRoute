@@ -422,6 +422,14 @@ appear only when the API and the worker share `PROMETHEUS_MULTIPROC_DIR` (see ab
 The Alloy snippet and the Grafana Cloud steps follow Grafana's documented interfaces but
 have not been run against a live stack from this repository.
 
+### Load tests and game days
+
+`loadtest/` holds a Locust load test (browse, chat over SSE with TTFT, upload) with an
+error-rate/TTFT gate, and guarded chaos scripts (Qdrant down, Redis down,
+`CHAOS_LLM_FAIL_RATE`) for the local stack; see [loadtest/README.md](loadtest/README.md).
+A keyless subset runs nightly (`.github/workflows/nightly-load.yml`). Findings from the
+first exercise are in [docs/gameday-01.md](docs/gameday-01.md).
+
 ### Deployment
 
 [docs/deploy.md](docs/deploy.md) covers the production image (`make prod-image`), the

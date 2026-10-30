@@ -32,8 +32,8 @@ actually served, latency from request start, estimated tokens and cost).
 
 Metrics (``app.metrics``) come from the same seams as the spans: stage durations,
 ``route_decisions_total``, ``chat_ttft_seconds`` (request start to the first model token),
-``rag_degraded_total`` (sources-only answers) and token/cost counters (the ``RouteLog``
-estimates).
+``rag_degraded_total`` (sources-only answers; ``retrieval_failed`` streams) and token/cost
+counters (the ``RouteLog`` estimates).
 
 Tracing (``app.telemetry``): inside the request's server span, ``rag.retrieve`` (with the
 retriever's ``rag.rewrite`` and ``rag.rerank`` children), ``rag.route`` and
@@ -477,6 +477,8 @@ class _Exchange:
                 span.set_attribute("rag.hits", len(hits))
         except Exception as exc:
             log.warning("retrieval failed (%s)", type(exc).__name__)
+            # the stream already answered 200, so count it: RAGDegradedAnswersHigh alerts
+            metrics.record_degraded("retrieval_failed")
             yield sse("error", {"code": "retrieval_failed"})
             return
         if not hits:

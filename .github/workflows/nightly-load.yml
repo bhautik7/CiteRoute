@@ -1,0 +1,98 @@
+name: Nightly load
+
+# Keyless load test of the production image against the compose data services.
+# There is no fake LLM/embedding mode at runtime, so CI runs only the keyless-safe subset:
+# BrowseUser (demo token, documents, sessions, routing dashboard, /healthz), deep health
+# and the demo-token rate limit. ChatUser and UploaderUser need real Gemini/Groq keys and
+# run locally (loadtest/README.md). No secrets are used.
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      users:
+        description: Concurrent BrowseUsers
+        default: "10"
+      duration:
+        description: Run time (locust -t)
+        default: "90s"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-load
+  cancel-in-progress: true
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      USERS: ${{ inputs.users || '10' }}
+      DURATION: ${{ inputs.duration || '90s' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: loadtest/requirements.txt
+      - run: pip install -r loadtest/requirements.txt
+
+      - name: Build production image (Space tree)
+        run: |
+          infra/hf-space/assemble.sh "$RUNNER_TEMP/hf-space"
+          docker build -t docairag-api "$RUNNER_TEMP/hf-space"
+
+      - name: Start data services, migrate, start API
+        run: |
+          docker compose -p docairag-ci -f infra/docker-compose.yml up -d --wait postgres redis qdrant
+          {
+            echo "DATABASE_URL=postgresql://docairag:docairag@postgres:5432/docairag"
+            echo "REDIS_URL=redis://redis:6379/0"
+            echo "QDRANT_URL=http://qdrant:6333"
+            echo "JWT_SECRET=ci-$(openssl rand -hex 32)"
+            echo "OWNER_PASSWORD=ci-$(openssl rand -hex 16)"
+            echo "METRICS_TOKEN=$(openssl rand -hex 32)"
+          } > "$RUNNER_TEMP/ci.env"
+          docker run --rm --network docairag-ci_default --env-file "$RUNNER_TEMP/ci.env" \
+            docairag-api alembic upgrade head
+          docker run -d --name docairag-ci --network docairag-ci_default \
+            --env-file "$RUNNER_TEMP/ci.env" -p 127.0.0.1:7860:7860 docairag-api
+          for _ in $(seq 1 45); do
+            curl -fsS http://127.0.0.1:7860/healthz/deep && exit 0
+            sleep 2
+          done
+          docker logs docairag-ci 2>&1 | tail -n 60
+          exit 1
+
+      - name: Load test (BrowseUser only)
+        run: |
+          mkdir -p loadtest-report
+          locust -f loadtest/locustfile.py BrowseUser --headless -H http://127.0.0.1:7860 \
+            -u "$USERS" -r 2 -t "$DURATION" --max-error-rate 0.01 \
+            --csv loadtest-report/nightly --html loadtest-report/nightly.html --only-summary
+
+      # Each BrowseUser takes one demo token; the limit is 20 per IP per hour, so a burst
+      # past it must turn into 429s (and never 5xx).
+      - name: Demo-token rate limit holds
+        run: |
+          codes=$(for _ in $(seq 1 25); do
+            curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:7860/auth/demo
+          done | sort | uniq -c)
+          echo "$codes"
+          echo "$codes" | grep -q ' 429$'
+          ! echo "$codes" | grep -q ' 5[0-9][0-9]$'
+
+      - name: API logs
+        if: always()
+        run: docker logs docairag-ci > loadtest-report/api.log 2>&1 || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-load-report
+          path: loadtest-report/
+          retention-days: 14

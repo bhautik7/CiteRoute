@@ -17,7 +17,8 @@ Metrics (README "Metrics" has the full reference table):
   observed by the same ``app.telemetry`` stage seams that create the ``rag.*`` spans, so
   spans and metrics never drift; ``retrieve`` contains ``rewrite`` and ``rerank``),
   ``route_decisions_total{tier}``, ``chat_ttft_seconds{tier}`` (request start to first
-  model token), ``rag_degraded_total{reason}`` (sources-only answers, sparse-only search).
+  model token), ``rag_degraded_total{reason}`` (sources-only answers, sparse-only search,
+  failed retrieval).
 * LLM: ``llm_tokens_total{model,direction}`` and ``llm_cost_usd_total{model}`` (the same
   estimates as ``RouteLog``; chat answers only, not query rewrites),
   ``llm_errors_total{provider,kind}``, ``llm_fallbacks_total{tier}`` (moved past a failed
