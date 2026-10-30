@@ -8,6 +8,9 @@ os.environ["OWNER_PASSWORD"] = "owner-pass"
 os.environ["CELERY_ALWAYS_EAGER"] = "true"
 os.environ["STORAGE_BACKEND"] = "local"
 
+import socket
+from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine
@@ -18,6 +21,30 @@ from app import db, storage
 from app.db import Base, get_db
 from app.main import app
 from app.storage import LocalObjectStore
+
+
+# Hermetic tests: any attempt to open a network connection (e.g. a tokenizer vocab
+# download, a real DNS lookup or HTTP request) fails loudly. Unix sockets stay allowed.
+class NetworkAccessError(RuntimeError):
+    pass
+
+
+_real_connect = socket.socket.connect
+
+
+def _guarded_connect(self: socket.socket, address: Any) -> None:
+    if self.family == socket.AF_UNIX:
+        _real_connect(self, address)
+        return
+    raise NetworkAccessError(f"network access attempted in tests: {address!r}")
+
+
+def _guarded_getaddrinfo(*args: Any, **kwargs: Any) -> Any:
+    raise NetworkAccessError(f"DNS lookup attempted in tests: {args[:2]!r}")
+
+
+socket.socket.connect = _guarded_connect  # type: ignore[method-assign, assignment]
+socket.getaddrinfo = _guarded_getaddrinfo
 
 
 @pytest.fixture

@@ -1,3 +1,5 @@
+import asyncio
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -239,3 +241,155 @@ def test_transient_error_then_success_marks_ready(
 def test_retry_backoff_is_exponential_and_capped() -> None:
     assert [tasks.backoff_seconds(n) for n in range(4)] == [5, 10, 20, 40]
     assert tasks.backoff_seconds(20) == 300
+
+
+_BOUNDARY = "testboundary7f3a"
+
+
+def _multipart(name: str, payload: bytes) -> bytes:
+    return (
+        (
+            f"--{_BOUNDARY}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{name}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode()
+        + payload
+        + f"\r\n--{_BOUNDARY}--\r\n".encode()
+    )
+
+
+def _no_spooling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail if Starlette's form parser would spool the upload to a temp file."""
+    import starlette.formparsers
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("upload was spooled to disk")
+
+    monkeypatch.setattr(starlette.formparsers, "SpooledTemporaryFile", refuse)
+
+
+def _stream(data: bytes, piece: int = 4) -> Iterator[bytes]:
+    for i in range(0, len(data), piece):
+        yield data[i : i + piece]
+
+
+def test_upload_declared_too_large_returns_413_before_reading(
+    client: TestClient, owner: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(documents, "max_upload_bytes", lambda: 100)
+    pulled: list[int] = []
+
+    def body() -> Iterator[bytes]:
+        for part in _stream(_multipart("a.txt", b"x" * 50), 16):
+            pulled.append(len(part))
+            yield part
+
+    resp = client.post(
+        "/documents",
+        headers={
+            **owner,
+            "content-type": f"multipart/form-data; boundary={_BOUNDARY}",
+            "content-length": str(10_000_000),
+        },
+        content=body(),
+    )
+    assert resp.status_code == 413
+    assert sum(pulled) <= 16  # rejected on the header, the body was not consumed
+    assert client.get("/documents", headers=owner).json() == []
+
+
+async def _asgi_post(headers: dict[str, str], parts: list[bytes], pulled: list[int]) -> int:
+    """Drive the ASGI app directly so we can see how much of the body it consumed
+    (TestClient drains request bodies before calling the app)."""
+    from app.main import app
+
+    queue = list(parts)
+    statuses: list[int] = []
+
+    async def receive() -> dict[str, object]:
+        if not queue:
+            return {"type": "http.disconnect"}
+        part = queue.pop(0)
+        pulled.append(len(part))
+        return {"type": "http.request", "body": part, "more_body": bool(queue)}
+
+    async def send(message: dict[str, object]) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(int(str(message["status"])))
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/documents",
+        "raw_path": b"/documents",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+        "client": ("testclient", 1234),
+        "server": ("testserver", 80),
+    }
+    await app(scope, receive, send)  # type: ignore[arg-type]
+    return statuses[0]
+
+
+@pytest.mark.parametrize("declared", [None, "50"])
+def test_upload_undeclared_or_lying_body_over_cap_returns_413(
+    client: TestClient,
+    owner: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    object_store: LocalObjectStore,
+    declared: str | None,
+) -> None:
+    _no_spooling(monkeypatch)
+    monkeypatch.setattr(documents, "max_upload_bytes", lambda: 100)
+    payload = _multipart("big.txt", b"y" * 5000)
+    headers = {**owner, "content-type": f"multipart/form-data; boundary={_BOUNDARY}"}
+    if declared is not None:
+        headers["content-length"] = declared  # lies: claims to be under the cap
+
+    # through TestClient (no Content-Length -> chunked, or the lying header)
+    resp = client.post("/documents", headers=headers, content=_stream(payload, 64))
+    assert resp.status_code == 413
+
+    # at the ASGI level: the app stops pulling the body soon after the cap
+    pulled: list[int] = []
+    code = asyncio.run(_asgi_post(headers, list(_stream(payload, 64)), pulled))
+    assert code == 413
+    assert sum(pulled) < 100 + 64 * 3  # cap + headers + one in-flight piece, not 5 KB
+
+    assert client.get("/documents", headers=owner).json() == []
+    assert [p for p in object_store.root.rglob("*") if p.is_file()] == []
+
+
+def test_upload_exactly_at_cap_succeeds(
+    client: TestClient, owner: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_spooling(monkeypatch)
+    monkeypatch.setattr(documents, "max_upload_bytes", lambda: 100)
+    at_cap = b"z" * 100
+    code, body = _upload(client, owner, "fits.txt", at_cap)
+    assert code == 202
+    assert client.get(f"/documents/{body['id']}", headers=owner).json()["status"] == "ready"
+
+    # chunked (no Content-Length) at exactly the cap also succeeds
+    resp = client.post(
+        "/documents",
+        headers={**owner, "content-type": f"multipart/form-data; boundary={_BOUNDARY}"},
+        content=_stream(_multipart("fits2.txt", b"q" * 100), 7),
+    )
+    assert resp.status_code == 202
+
+    code, _ = _upload(client, owner, "over.txt", b"z" * 101)
+    assert code == 413
+
+
+def test_upload_requires_a_file_field(client: TestClient, owner: dict[str, str]) -> None:
+    resp = client.post("/documents", headers=owner, data={"other": "value"})
+    assert resp.status_code == 422
+    resp = client.post(
+        "/documents", headers={**owner, "content-type": "application/json"}, content=b"{}"
+    )
+    assert resp.status_code in (415, 422)

@@ -6,9 +6,10 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import PurePosixPath
-from typing import Annotated
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -20,6 +21,7 @@ from app.db import get_db
 from app.deps import Principal, get_principal, require_owner
 from app.ingest import fetch
 from app.ingest.parsers import SUPPORTED_EXTENSIONS
+from app.ingest.upload import InvalidUpload, UploadTooLarge, read_multipart_file
 from app.models import Document
 from app.worker import tasks
 
@@ -36,7 +38,7 @@ _MEDIA_TYPE_EXT = {
     "text/markdown": ".md",
 }
 _UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
-_READ_CHUNK = 1024 * 1024
+_MULTIPART_OVERHEAD = 64 * 1024  # boundaries + part headers allowed on top of the file
 
 
 class DocumentOut(BaseModel):
@@ -131,24 +133,58 @@ def _create_document(
     return doc, True
 
 
-@router.post("", response_model=DocumentOut, status_code=status.HTTP_202_ACCEPTED)
-def upload_document(
+_UPLOAD_OPENAPI: dict[str, Any] = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {"file": {"type": "string", "format": "binary"}},
+                }
+            }
+        },
+    }
+}
+
+
+@router.post(
+    "",
+    response_model=DocumentOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    openapi_extra=_UPLOAD_OPENAPI,
+)
+async def upload_document(
     request: Request,
     response: Response,
-    file: Annotated[UploadFile, File()],
     principal: Annotated[Principal, Depends(require_owner)],
     session: Annotated[Session, Depends(get_db)],
     store: Annotated[storage.ObjectStore, Depends(get_store)],
 ) -> Document:
+    """Multipart upload (field ``file``), read as a bounded stream (never spooled)."""
     limit = max_upload_bytes()
+    body_limit = limit + _MULTIPART_OVERHEAD
     too_large = HTTPException(
         status.HTTP_413_CONTENT_TOO_LARGE, f"File exceeds the {limit}-byte upload limit"
     )
     declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > limit + 64 * 1024:
-        raise too_large
+    if declared.isdigit() and int(declared) > body_limit:
+        raise too_large  # fail fast; the stream below is still capped independently
 
-    filename = sanitize_filename(file.filename)
+    try:
+        raw_name, data = await read_multipart_file(
+            request.headers.get("content-type", ""),
+            request.stream(),
+            max_file_bytes=limit,
+            max_body_bytes=body_limit,
+        )
+    except UploadTooLarge:
+        raise too_large from None
+    except InvalidUpload as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+
+    filename = sanitize_filename(raw_name)
     ext = PurePosixPath(filename).suffix
     if ext not in SUPPORTED_EXTENSIONS:
         raise HTTPException(
@@ -157,17 +193,12 @@ def upload_document(
             + ", ".join(sorted(SUPPORTED_EXTENSIONS)),
         )
 
-    buf = bytearray()
-    while part := file.file.read(_READ_CHUNK):
-        buf.extend(part)
-        if len(buf) > limit:
-            raise too_large
-
-    doc, created = _create_document(
+    doc, created = await run_in_threadpool(
+        _create_document,
         session,
         store,
         principal,
-        bytes(buf),
+        data,
         ext=ext,
         title=PurePosixPath(filename).stem,
         source_type="upload",
