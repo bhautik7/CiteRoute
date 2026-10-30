@@ -10,6 +10,9 @@ at least 5 answers. The `reason` label says which degradation:
 - `all_providers_down`: sources-only answers, because every LLM target failed.
 - `sparse_only`: the query embedding failed, so retrieval ran on BM25 (sparse) vectors
   only.
+- `retrieval_failed`: retrieval itself failed (usually Qdrant unreachable); the chat
+  stream answered HTTP 200 and then `error {code: retrieval_failed}`, so the 5xx
+  availability SLO does not see it.
 
 ## Impact
 
@@ -34,6 +37,7 @@ at least 5 answers. The `reason` label says which degradation:
   rotated, `EMBEDDING_MODEL` is invalid, or there are network problems. The query
   embedding cache (Redis) only hides this for repeated questions.
 - `all_providers_down`: see `llm-all-providers-down.md`.
+- `retrieval_failed`: chat fails outright for everyone (no answer, no sources).
 
 ## Diagnosis
 
@@ -55,6 +59,11 @@ at least 5 answers. The `reason` label says which degradation:
 - Key or model problems: fix the secret or `EMBEDDING_MODEL` (keep `EMBEDDING_DIM`
   matching the collection) and restart.
 - `all_providers_down`: follow `llm-all-providers-down.md`.
+- `retrieval_failed`: check `/healthz/deep` (qdrant `down`?) and the API logs
+  (`retrieval failed (<ExceptionType>)`). Restore Qdrant (Qdrant Cloud console; locally
+  `docker start` the qdrant container). Data lives in its volume; no re-ingestion is
+  needed unless the collection is gone. Seen in game day 01
+  (`docs/incidents/2026-10-30-gameday-qdrant-down.md`).
 
 ## Escalation
 

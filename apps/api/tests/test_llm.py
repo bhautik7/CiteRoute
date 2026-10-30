@@ -409,6 +409,52 @@ def test_chaos_rate_partial_uses_rng() -> None:
     assert stream.attempts[0].outcome.startswith("chaos")
 
 
+def test_llm_chaos_rate_forces_failures_and_fallback() -> None:
+    """Chaos failures behave like provider outages (retry, fallback, breaker) but are
+    labelled ``kind="chaos"`` in llm_errors_total so real-provider alerts stay clean."""
+    from app import metrics
+
+    def errors(provider: str, kind: str) -> float:
+        reg = metrics.get_metrics().registry
+        return reg.get_sample_value("llm_errors_total", {"provider": provider, "kind": kind}) or 0
+
+    def fallbacks() -> float:
+        reg = metrics.get_metrics().registry
+        return reg.get_sample_value("llm_fallbacks_total", {"tier": "weak"}) or 0
+
+    # rate 0.5 with scripted rolls: both groq attempts (try + retry) injected, gemini passes
+    rolls = iter([0.1, 0.2, 0.9])
+    gemini, groq = FakeProvider("gemini", default=Ok(["fb"])), FakeProvider("groq")
+    clock = Clock()
+    settings = _settings(chaos_llm_fail_rate=0.5, llm_breaker_failure_threshold=1)
+    client = _client(gemini, groq, settings=settings, clock=clock, rng=lambda: next(rolls))
+    before_chaos, before_fb = errors("groq", "chaos"), fallbacks()
+    before_server = errors("groq", "server_error")
+
+    stream = client.stream("weak", MESSAGES)
+    assert collect(stream) == ["fb"]
+    assert groq.calls == []  # injected before the provider is reached
+    assert stream.served_by == Target("gemini", FLASH_LITE)
+    assert [a.outcome.startswith("chaos") for a in stream.attempts] == [True, True, False]
+    assert errors("groq", "chaos") - before_chaos == 2
+    assert errors("groq", "server_error") == before_server  # not mislabelled as real 5xx
+    assert fallbacks() - before_fb == 1
+    assert client.circuit_states()["groq"] is True  # counts toward the breaker
+
+    # rate 1.0 is deterministic: every attempt fails without consulting the rng
+    def never() -> float:
+        raise AssertionError("rng must not decide when the rate is 1")
+
+    always = _client(
+        FakeProvider("gemini"),
+        FakeProvider("groq"),
+        settings=_settings(chaos_llm_fail_rate=1.0),
+        rng=never,
+    )
+    with pytest.raises(AllProvidersDown):
+        collect(always.stream("weak", MESSAGES))
+
+
 def test_chaos_rate_zero_never_injects() -> None:
     def rng() -> float:
         raise AssertionError("rng must not be consulted when the rate is 0")

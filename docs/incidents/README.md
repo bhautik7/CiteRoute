@@ -35,4 +35,8 @@ later is fine.
 
 | Date | Severity | Title | Postmortem |
 | --- | --- | --- | --- |
-| | | No incidents yet. | |
+| 2026-10-30 | SEV2 (game day) | GAME DAY: Qdrant down makes chat fail silently | [link](2026-10-30-gameday-qdrant-down.md) |
+| 2026-10-30 | SEV3 (game day) | GAME DAY: Redis down hides failed uploads | [link](2026-10-30-gameday-redis-down.md) |
+| 2026-10-30 | SEV2 (game day) | GAME DAY: every LLM provider failing | [link](2026-10-30-gameday-llm-chaos.md) |
+
+Game-day entries are planned exercises (`docs/gameday-01.md`), not real outages.

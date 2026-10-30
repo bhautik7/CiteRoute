@@ -442,6 +442,22 @@ def test_retrieval_failure_emits_error_code_without_details(chat_env: Chat) -> N
     assert "secret-host" not in r.text and "Traceback" not in r.text
 
 
+def test_retrieval_failure_counts_as_degraded(chat_env: Chat) -> None:
+    """Game day 01: a Qdrant outage answers HTTP 200 + error event, invisible to the 5xx
+    availability SLO; rag_degraded_total{reason="retrieval_failed"} makes it alertable."""
+    from app import metrics
+
+    def count() -> float:
+        reg = metrics.get_metrics().registry
+        labels = {"reason": "retrieval_failed"}
+        return reg.get_sample_value("rag_degraded_total", labels) or 0.0
+
+    before = count()
+    chat_env.retriever.fail = True
+    chat_env.post("anything")
+    assert count() - before == 1
+
+
 def test_mid_stream_failure_emits_error_and_persists_partial(chat_env: Chat) -> None:
     chat_env.provider.scripts = [
         Script(tokens=["Paris ", "is "], fail_after=ProviderError("gemini HTTP 500 sk-abc"))
