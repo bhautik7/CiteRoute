@@ -56,6 +56,45 @@ It loads the repo-root `.env` and uses the same settings as the API ( `DATABASE_
 `--queue` to hand it to the Celery worker instead). It is idempotent: documents are
 deduplicated by content hash, so re-running creates nothing new and retries only failed ones.
 
+### Evaluation
+
+`apps/api/eval/golden.jsonl` holds 39 questions over the demo corpus (26 labelled `simple`,
+13 `complex`), each with the title(s) of the documents that answer it and a phrase from
+them (the tests check both against `docs/demo-corpus`). Run the eval with:
+
+```sh
+make eval                       # in the dev container; = the CI "Eval gate" step
+# or, from apps/api with the deps installed:
+python -m eval.run_eval --min-hit-rate 0.9 --min-mrr 0.75 [--k 6] [--json report.json]
+python -m eval.run_eval --live  # real Gemini embeddings / Cohere rerank from .env keys (network)
+```
+
+The default run is offline and needs no keys: the corpus goes through the real seed and
+ingestion path into in-memory SQLite and Qdrant, dense vectors come from a deterministic
+hashing embedder (`eval/embedder.py`, lexical, not semantic), and sparse vectors, RRF
+fusion, the `Retriever` and the reranker (its lexical BM25 stage) are the production code.
+Each question is also routed by the heuristic router over its retrieved context.
+The command exits 1 below the hit-rate@k or MRR gate.
+
+Observed offline (k = 6 = `RETRIEVAL_TOP_K`, chunk-level ranks):
+
+| metric | value |
+| --- | --- |
+| hit-rate@1 / @3 / @6 | 0.769 / 0.974 / 1.000 |
+| MRR@6 | 0.872 |
+| strong-tier share | 2.6% (1 of 39) |
+| est. cost saved vs all-strong | 89.9% (300 output tokens assumed per answer) |
+| router vs labels | simple kept weak 26/26; complex sent strong 1/13; score AUC 0.69 |
+
+Read these numbers with care. The corpus is small (11 documents, 51 chunks) and the
+questions were written from the documents, so they share much of their vocabulary;
+hit-rate@6 is at its ceiling, and the gate (0.9 / 0.75) is there to catch regressions, not
+to show quality. The interesting signals are hit-rate@1 and MRR: the lexical reranker
+lowers hit-rate@1 compared with the fused order (0.872 without reranking), and the
+heuristic router barely separates simple from complex questions, so most of the "saving"
+comes from sending almost everything to the weak tier. `--live` runs give the real
+embedding/reranker numbers.
+
 Requires Docker. See `docs/superpowers/specs/` for the design.
 
 If host port 5432 is taken by a local Postgres, set `POSTGRES_PORT` (e.g. `POSTGRES_PORT=55432 make up`) and adjust `DATABASE_URL`.
