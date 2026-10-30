@@ -27,7 +27,7 @@ from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import db, embeddings, redis_client, storage, vectorstore
+from app import db, embeddings, metrics, redis_client, storage, vectorstore
 from app.db import Base, get_db
 from app.embeddings import FakeEmbedder
 from app.main import app
@@ -48,6 +48,12 @@ def span_exporter() -> Generator[InMemorySpanExporter]:
     SPAN_EXPORTER.clear()
     yield SPAN_EXPORTER
     SPAN_EXPORTER.clear()
+
+
+@pytest.fixture(autouse=True)
+def fresh_metrics() -> metrics.Metrics:
+    """Every test records into an empty Prometheus registry (absolute, order-free values)."""
+    return metrics.reset()
 
 
 # Hermetic tests: any attempt to open a network connection (e.g. a tokenizer vocab
@@ -141,6 +147,7 @@ class FakeRedis:
         self.down = False
         self.round_trips = 0
         self._data: dict[str, tuple[bytes, float | None]] = {}
+        self.lists: dict[str, list[bytes]] = {}
 
     def round_trip(self) -> None:
         self.round_trips += 1
@@ -191,6 +198,10 @@ class FakeRedis:
     def ping(self) -> bool:
         self.round_trip()
         return True
+
+    def llen(self, name: str) -> int:
+        self.round_trip()
+        return len(self.lists.get(name, []))
 
 
 @pytest.fixture(autouse=True)

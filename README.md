@@ -186,6 +186,84 @@ environment, not by the settings loader, so export them (for example
   `NEXT_PUBLIC_VITALS_URL` is set at build time, as one small JSON `sendBeacon` per metric
   with the page path.
 
+### Metrics (Prometheus)
+
+The API serves Prometheus metrics at `GET /metrics` (`apps/api/app/metrics.py`, using
+`prometheus_client`). Labels are bounded by design, because the Grafana dashboards, SLOs
+and alerts are built on them: route templates (never raw paths), a fixed set of HTTP
+methods (anything else is `OTHER`), status codes, stage names, tiers, configured provider
+and model names, and fixed reason/kind values. Labels never hold question or document
+text, document, session or workspace ids, user subjects, client IPs or error messages.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `http_requests_total` | counter | `method`, `route`, `status` | Requests by route template (`/documents/{document_id}`) and status code. Requests that match no route (404s, scanners, CORS preflights answered by the CORS middleware) share `route="unmatched"`. `/metrics` and `/healthz*` are not counted. |
+| `http_request_duration_seconds` | histogram | `method`, `route` | Time until the last response byte. A chat SSE response is timed to the end of the stream, so use `chat_ttft_seconds` for answer latency. Buckets 5 ms to 60 s. |
+| `rag_stage_duration_seconds` | histogram | `stage` | RAG stage duration: `rewrite`, `retrieve` (includes rewrite and rerank), `rerank`, `route`, `generate` (until the model stream ends). Recorded at the same seams as the `rag.*` spans. Buckets 5 ms to 30 s. |
+| `route_decisions_total` | counter | `tier` | Router decisions (`strong`, `weak`). No-source and degraded answers are not routed. |
+| `chat_ttft_seconds` | histogram | `tier` | Chat request start to the first model token, retrieval and routing included. This is the answer-latency SLI. Buckets 250 ms to 45 s. |
+| `rag_degraded_total` | counter | `reason` | `all_providers_down` (sources-only answer) or `sparse_only` (query embedding failed, BM25-only search). |
+| `llm_tokens_total` | counter | `model`, `direction` | Estimated tokens of chat answers (`in`/`out`): the same estimates as the `route_logs` rows. Query rewrites are not included. |
+| `llm_cost_usd_total` | counter | `model` | Estimated cost of chat answers in USD at list prices (`app/cost.py`). |
+| `llm_errors_total` | counter | `provider`, `kind` | Failed provider attempts. `kind` is one of `rate_limited`, `server_error`, `auth`, `client_error`, `timeout`, `transport`, `invalid_response` or `chaos`. |
+| `llm_fallbacks_total` | counter | `tier` | Times a call moved past a failed or circuit-open target to the next target in its chain. |
+| `llm_circuit_open` | gauge | `provider` | 1 while a provider's circuit breaker is open. Read from the breakers at scrape time. |
+| `ingest_duration_seconds` | histogram | `outcome` | Ingestion task run time, labelled `ready`, `failed`, `skipped` or `retry` (a failed run that will be retried). Buckets 0.5 s to 1 h. |
+| `ingest_failures_total` | counter | `reason` | Documents marked failed: `parse_error`, `missing_original`, `embedding_rejected`, `store_misconfigured` or `retries_exhausted`. |
+| `queue_depth` | gauge | `queue` | Tasks waiting in the Celery queue (`LLEN celery`). |
+| `cache_hits_total`, `cache_misses_total` | counter | `cache` | Query-embedding cache (`query_embedding`). A Redis outage counts as misses. |
+| `rate_limited_total` | counter | `route` | Requests rejected with 429, by limit: `login`, `demo` or `chat`. |
+| `process_*` | various | | API process memory, CPU and open file descriptors. |
+
+- **Queue depth and Upstash.** `queue_depth` is read with one `LLEN` at scrape time,
+  through the API's fail-soft Redis client (1 s timeout, circuit breaker). The value is
+  cached for `METRICS_QUEUE_DEPTH_CACHE_SECONDS` (default 30), so scraping costs at most one
+  Redis command per window. If Redis fails, the last known value is kept, and the scrape
+  still succeeds. The series is absent until a value has been read.
+- **API and worker in one container.** The API and the Celery worker are separate
+  processes. In the single-container deployment (supervisord runs uvicorn and the worker),
+  set `PROMETHEUS_MULTIPROC_DIR` to the same directory for both programs. Every process
+  then writes its values to memory-mapped files in that directory, and the API's
+  `/metrics` merges them, so one scrape target covers the API and the worker (ingest
+  duration and failures). The directory must exist and be empty before either process
+  starts, so clear it in the container's start command:
+
+  ```bash
+  rm -rf /tmp/prometheus && mkdir -p /tmp/prometheus   # then exec supervisord
+  ```
+
+  This is `prometheus_client`'s multiprocess mode. It was chosen over a second HTTP port
+  on the worker because a Space exposes one port, and over deriving ingest metrics from
+  database status because that would lose per-run timing and retries. Without the
+  variable (local development), each process keeps its own values, and the worker's
+  metrics are not visible from the API. Run uvicorn with one worker process: the breaker
+  gauge and the process metrics describe the process that answers the scrape.
+- **Security.** The Space is public, so `/metrics` is protected. `METRICS_ENABLED=false`
+  turns it off (404). With `METRICS_TOKEN` set, scrapes must send
+  `Authorization: Bearer <token>` (otherwise 401). The token must be at least 16
+  characters; generate one with `openssl rand -hex 32` and keep it in the platform's
+  secret store. Without a token, `/metrics` answers only loopback clients and only when
+  `APP_ENV` is `dev`, `development`, `local` or `test`. In any other environment it is a
+  404. Set a token in production. `X-Forwarded-For` is never trusted for this check.
+- **Scrape config.** Grafana Cloud's Metrics Endpoint integration, or any Prometheus or
+  Grafana Alloy, can scrape the public URL with the bearer token:
+
+  ```yaml
+  scrape_configs:
+    - job_name: docairag
+      scrape_interval: 60s
+      scheme: https
+      metrics_path: /metrics
+      authorization:
+        type: Bearer
+        credentials_file: /etc/prometheus/docairag-metrics-token
+      static_configs:
+        - targets: ["<user>-<space>.hf.space"]
+  ```
+
+  For local development, scrape `http://localhost:8000/metrics` from the same machine
+  (no token needed while `APP_ENV=dev`).
+
 Requires Docker. See `docs/superpowers/specs/` for the design.
 
 If host port 5432 is taken by a local Postgres, set `POSTGRES_PORT` (e.g. `POSTGRES_PORT=55432 make up`) and adjust `DATABASE_URL`.

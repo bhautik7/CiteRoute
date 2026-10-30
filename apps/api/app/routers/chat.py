@@ -30,6 +30,11 @@ in the threadpool; DB work too. Then:
 Every saved assistant answer gets a ``RouteLog`` (tier, router score, the model that
 actually served, latency from request start, estimated tokens and cost).
 
+Metrics (``app.metrics``) come from the same seams as the spans: stage durations,
+``route_decisions_total``, ``chat_ttft_seconds`` (request start to the first model token),
+``rag_degraded_total`` (sources-only answers) and token/cost counters (the ``RouteLog``
+estimates).
+
 Tracing (``app.telemetry``): inside the request's server span, ``rag.retrieve`` (with the
 retriever's ``rag.rewrite`` and ``rag.rerank`` children), ``rag.route`` and
 ``rag.generate``. ``rag.generate`` spans several SSE frames, so it is never made the
@@ -66,7 +71,7 @@ from sqlalchemy.orm import Session
 from starlette.responses import StreamingResponse
 from starlette.types import Send
 
-from app import answering, cost, db, llm, routing
+from app import answering, cost, db, llm, metrics, routing
 from app.db import get_db
 from app.deps import Principal, get_principal
 from app.llm import AllProvidersDown, LLMClient, LLMStream, LLMStreamError
@@ -259,6 +264,8 @@ def _save_answer(
     tokens_in = answer.tokens_in if answer.generated else 0
     tokens_out = cost.count_tokens(content) if answer.generated else 0
     est = cost.estimate(answer.model, tokens_in, tokens_out) if answer.generated else 0.0
+    if answer.generated:  # the same estimates as the RouteLog row below
+        metrics.record_llm_usage(answer.model, tokens_in, tokens_out, est)
     with db.new_session() as s:
         msg = Message(
             session_id=session_id,
@@ -390,6 +397,8 @@ class _GenerateSpan:
         if self._ended:
             return
         self._ended = True
+        # same seam as the span: rag_stage_duration_seconds{stage="generate"}
+        metrics.observe_stage("generate", time.monotonic() - self._started)
         span = self.span
         span.set_attribute("rag.outcome", outcome)
         span.set_attribute("rag.output.chunks", len(answer.parts))
@@ -483,6 +492,7 @@ class _Exchange:
             route = await run_in_threadpool(self._router.route, self._query, sources)
             span.set_attribute("rag.tier", route.tier)
             span.set_attribute("rag.router.score", route.score)
+        metrics.record_route_decision(route.tier)
         prompt = answering.build_prompt(self._query, sources, history)
         answer = Answer(
             route.tier, route.score, "", cost.count_message_tokens(prompt), generated=True
@@ -500,11 +510,13 @@ class _Exchange:
                         answer.model = served.model if served is not None else "unknown"
                         self._answer = answer
                         gen.first_token(answer.model)
+                        metrics.observe_ttft(answer.tier, time.monotonic() - self._started)
                         yield sse("route", {"tier": answer.tier, "model": answer.model})
                     answer.parts.append(token)
                     yield sse("token", {"text": token})
         except AllProvidersDown as exc:
             gen.end("all_providers_down", answer, error=exc)
+            metrics.record_degraded("all_providers_down")
             log.warning("all LLM providers down (tier %s); retrieval-only answer", route.tier)
             degraded = Answer("none", route.score, "retrieval-only")
             text = answering.retrieval_only_answer(sources)

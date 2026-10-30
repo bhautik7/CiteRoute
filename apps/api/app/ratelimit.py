@@ -26,7 +26,7 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
 
-from app import redis_client
+from app import metrics, redis_client
 from app.config import get_settings
 from app.deps import Principal, get_principal
 from app.redis_client import RedisGuard, RedisLike
@@ -88,9 +88,11 @@ def client_ip(peer: str | None, forwarded_for: str | None, hops: int) -> str:
     return peer or "unknown"
 
 
-def enforce(key: str, limit: int, window_s: int) -> None:
+def enforce(key: str, limit: int, window_s: int, *, name: str) -> None:
+    """429 once ``key`` is over ``limit``; ``name`` (login/demo/chat) labels the metric."""
     decision = get_rate_limiter().acquire(key, limit, window_s)
     if not decision.allowed:
+        metrics.record_rate_limited(name)
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "Too many requests",
@@ -110,17 +112,21 @@ def limit_login(request: Request) -> None:
         f"login:{_request_ip(request)}",
         s.rate_limit_login_requests,
         s.rate_limit_login_window_seconds,
+        name="login",
     )
 
 
 def limit_demo(request: Request) -> None:
     s = get_settings()
     enforce(
-        f"demo:{_request_ip(request)}", s.rate_limit_demo_requests, s.rate_limit_demo_window_seconds
+        f"demo:{_request_ip(request)}",
+        s.rate_limit_demo_requests,
+        s.rate_limit_demo_window_seconds,
+        name="demo",
     )
 
 
 def limit_chat(principal: Annotated[Principal, Depends(get_principal)]) -> None:
     s = get_settings()
     key = f"chat:{principal.workspace}:{principal.subject}"
-    enforce(key, s.rate_limit_chat_requests, s.rate_limit_chat_window_seconds)
+    enforce(key, s.rate_limit_chat_requests, s.rate_limit_chat_window_seconds, name="chat")

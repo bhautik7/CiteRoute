@@ -38,6 +38,7 @@ never keys.
 import logging
 import os
 import threading
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
@@ -50,6 +51,7 @@ from opentelemetry.sdk.trace.sampling import ParentBased, Sampler, TraceIdRatioB
 from opentelemetry.trace import Span, Status, StatusCode
 from opentelemetry.util.types import AttributeValue
 
+from app import metrics
 from app.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -63,6 +65,7 @@ DEFAULT_EXPORTER_TIMEOUT_SECONDS = 5.0
 DEFAULT_EXPORT_TIMEOUT_MILLIS = 10_000
 # Regexes (searched in the full URL) for requests that are never traced.
 EXCLUDED_URLS = r"/healthz(/.*)?$,/metrics$"
+RAG_PREFIX = "rag."  # stage spans; their durations also feed app.metrics
 
 _lock = threading.Lock()
 _setup_done = False
@@ -81,10 +84,14 @@ def mark_error(span: Span, error: BaseException | str) -> None:
 def stage_span(name: str, attributes: Mapping[str, AttributeValue] | None = None) -> Iterator[Span]:
     """A current span for one synchronous (no ``yield`` inside) pipeline stage.
 
+    ``rag.<stage>`` spans also observe ``rag_stage_duration_seconds{stage}``, so spans
+    and metrics come from one seam.
+
     Exceptions mark it failed via ``mark_error`` (no message, no stack trace) and
     propagate. Not for use across ``yield`` in a generator: see ``rag.generate`` in
     ``app.routers.chat`` for a span that outlives several frames.
     """
+    started = time.perf_counter()
     with tracer.start_as_current_span(
         name, attributes=attributes, record_exception=False, set_status_on_exception=False
     ) as span:
@@ -93,6 +100,10 @@ def stage_span(name: str, attributes: Mapping[str, AttributeValue] | None = None
         except BaseException as exc:
             mark_error(span, exc)
             raise
+        finally:
+            # same seam as the span: rag.<stage> -> rag_stage_duration_seconds{stage}
+            if name.startswith(RAG_PREFIX):
+                metrics.observe_stage(name.removeprefix(RAG_PREFIX), time.perf_counter() - started)
 
 
 def _flag(environ: Mapping[str, str], name: str) -> bool:
