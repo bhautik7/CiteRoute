@@ -1,0 +1,218 @@
+# promtool unit tests for alerts.yaml (run by infra/validate.sh when PROMTOOL is set):
+#   docker run --rm -v "$PWD/infra:/infra:ro" -w /infra/grafana --entrypoint promtool \
+#     prom/prometheus:v3.13.5 test rules /infra/grafana/alerts.test.yaml
+# Series values are per evaluation_interval (1m); "0+10x120" = a counter growing 10/min.
+
+rule_files:
+  - alerts.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # 1/3 of requests fail: 33x the 1% budget -> page.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="docairag",method="POST",route="/chat/stream",status="200"}'
+        values: '0+10x120'
+      - series: 'http_requests_total{job="docairag",method="POST",route="/chat/stream",status="500"}'
+        values: '0+5x120'
+      - series: 'http_requests_total{job="docairag",method="GET",route="unmatched",status="500"}'
+        values: '0+1000x120' # scanners never count
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: SLOAvailabilityBurnPage
+        exp_alerts:
+          - exp_labels: {severity: page, slo: availability}
+            exp_annotations:
+              summary: API availability error budget is burning fast
+              description: '33.33% of user-facing API requests are failing with 5xx (SLO: 99% succeed over 30 days; this burns 2% or more of the monthly budget per hour).'
+              runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-availability-burn-page.md
+
+  # Same 50% error ratio, but only ~12 requests an hour: below the paging floor.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="docairag",method="POST",route="/chat/stream",status="200"}'
+        values: '0+0.1x120'
+      - series: 'http_requests_total{job="docairag",method="POST",route="/chat/stream",status="500"}'
+        values: '0+0.1x120'
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: SLOAvailabilityBurnPage
+        exp_alerts: []
+
+  # Only healthy traffic: no alert.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="docairag",method="GET",route="/documents",status="200"}'
+        values: '0+10x120'
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: SLOAvailabilityBurnPage
+        exp_alerts: []
+
+  # 80% of answers slower than 5 s to the first token (budget 5%, page at 72%).
+  - interval: 1m
+    input_series:
+      - series: 'chat_ttft_seconds_bucket{job="docairag",tier="weak",le="5.0"}'
+        values: '0+2x120'
+      - series: 'chat_ttft_seconds_count{job="docairag",tier="weak"}'
+        values: '0+10x120'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: SLOLatencyBurnPage
+        exp_alerts:
+          - exp_labels: {severity: page, slo: latency}
+            exp_annotations:
+              summary: Chat time-to-first-token error budget is burning fast
+              description: '80% of chat answers took more than 5 s to the first token (SLO: 95% within 5 s over 30 days).'
+              runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-latency-burn-page.md
+
+  # Half of the finished ingestions fail (embedding rejected) -> page.
+  - interval: 1m
+    input_series:
+      - series: 'ingest_duration_seconds_count{job="docairag",outcome="ready"}'
+        values: '0+1x120'
+      - series: 'ingest_duration_seconds_count{job="docairag",outcome="failed"}'
+        values: '0+1x120'
+      - series: 'ingest_failures_total{job="docairag",reason="embedding_rejected"}'
+        values: '0+1x120'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: SLOIngestBurnPage
+        exp_alerts:
+          - exp_labels: {severity: page, slo: ingest}
+            exp_annotations:
+              summary: Document ingestion error budget is burning fast
+              description: '50% of finished ingestions failed (parse errors excluded; SLO: 99% succeed over 30 days).'
+              runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-ingest-burn-page.md
+
+  # Unparseable uploads are the uploader's problem, not an SLO breach.
+  - interval: 1m
+    input_series:
+      - series: 'ingest_duration_seconds_count{job="docairag",outcome="ready"}'
+        values: '0+1x120'
+      - series: 'ingest_duration_seconds_count{job="docairag",outcome="failed"}'
+        values: '0+1x120'
+      - series: 'ingest_failures_total{job="docairag",reason="parse_error"}'
+        values: '0+1x120'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: SLOIngestBurnPage
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="docairag",instance="host.docker.internal:8000"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ApiTargetDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: docairag, instance: "host.docker.internal:8000"}
+            exp_annotations:
+              summary: Prometheus cannot scrape the DocAIRAG API
+              description: 'The scrape of host.docker.internal:8000 has failed for 5 minutes: the API is down, asleep, or rejecting the metrics token. Every other alert is blind meanwhile.'
+              runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/api-target-down.md
+
+  # Every circuit open -> page; one open circuit alone is a fallback, not an outage.
+  - interval: 1m
+    input_series:
+      - series: 'llm_circuit_open{job="docairag",provider="gemini"}'
+        values: '1x20'
+      - series: 'llm_circuit_open{job="docairag",provider="groq"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LLMAllProvidersDown
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: No LLM provider is answering; chat returns sources only
+              description: 'Sources-only answers or circuit breakers show every LLM provider failing (value 2). Users get retrieved passages without a generated answer.'
+              runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/llm-all-providers-down.md
+      - eval_time: 20m
+        alertname: LLMCircuitOpen
+        exp_alerts:
+          - exp_labels: {severity: ticket, provider: gemini}
+            exp_annotations:
+              summary: LLM circuit breaker for gemini keeps opening
+              description: 'The gemini circuit was open 100% of the last 15 minutes; calls fall back to the next provider (slower, other model).'
+              runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/llm-circuit-open.md
+          - exp_labels: {severity: ticket, provider: groq}
+            exp_annotations:
+              summary: LLM circuit breaker for groq keeps opening
+              description: 'The groq circuit was open 100% of the last 15 minutes; calls fall back to the next provider (slower, other model).'
+              runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/llm-circuit-open.md
+
+  - interval: 1m
+    input_series:
+      - series: 'llm_circuit_open{job="docairag",provider="gemini"}'
+        values: '1x20'
+      - series: 'llm_circuit_open{job="docairag",provider="groq"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LLMAllProvidersDown
+        exp_alerts: []
+
+  # 1 in 4 chat answers is sources-only.
+  - interval: 1m
+    input_series:
+      - series: 'rag_degraded_total{job="docairag",reason="all_providers_down"}'
+        values: '0+1x60'
+      - series: 'http_requests_total{job="docairag",method="POST",route="/chat/stream",status="200"}'
+        values: '0+4x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: RAGDegradedAnswersHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket, reason: all_providers_down}
+            exp_annotations:
+              summary: Many chat answers are degraded (all_providers_down)
+              description: '25% of chat answers in the last 15 minutes were degraded with reason all_providers_down (all_providers_down: sources only; sparse_only: keyword-only retrieval).'
+              runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/rag-degraded-answers-high.md
+
+  # Tasks waiting, worker metrics present but nothing finishing.
+  - interval: 1m
+    input_series:
+      - series: 'queue_depth{job="docairag",queue="celery"}'
+        values: '3x60'
+      - series: 'ingest_duration_seconds_count{job="docairag",outcome="ready"}'
+        values: '5x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: IngestQueueStuck
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: Ingestion queue is not draining
+              description: '3 ingestion task(s) are waiting and no ingestion run has finished for 45 minutes: the worker is down or stuck.'
+              runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/ingest-queue-stuck.md
+
+  # The queue drains: runs keep finishing.
+  - interval: 1m
+    input_series:
+      - series: 'queue_depth{job="docairag",queue="celery"}'
+        values: '3x60'
+      - series: 'ingest_duration_seconds_count{job="docairag",outcome="ready"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: IngestQueueStuck
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'rate_limited_total{job="docairag",route="login"}'
+        values: '0+10x30'
+      - series: 'rate_limited_total{job="docairag",route="chat"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RateLimitSurge
+        exp_alerts:
+          - exp_labels: {severity: ticket, route: login}
+            exp_annotations:
+              summary: Surge of rate-limited requests on the login limit
+              description: '100 requests were rejected with 429 by the login limit in 10 minutes: abuse, a misbehaving client, or a limit set too low.'
+              runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/rate-limit-surge.md

@@ -50,6 +50,20 @@ jobs:
         env:
           TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken-cache
 
+  # Dashboards, alert rules and runbooks (infra/validate.sh): YAML/JSON validity, a runbook
+  # per alert, metric names checked against apps/api/app/metrics.py, promtool rule tests.
+  infra-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - run: infra/validate.sh
+        env:
+          PROMTOOL: docker
+
   docker-build:
     runs-on: ubuntu-latest
     steps:

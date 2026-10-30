@@ -1,5 +1,10 @@
 name: docairag
 
+# Data services start with `make up`. The local observability stack (OTel Collector,
+# Prometheus, Alertmanager, Tempo, Loki, Grafana) is behind the `obs` profile and starts
+# with `make up-obs`. Observability ports bind to 127.0.0.1 only and can be moved with the
+# *_PORT variables (defaults below) when another project already uses them.
+
 services:
   qdrant:
     image: qdrant/qdrant:v1.20.0
@@ -24,6 +29,106 @@ services:
     volumes:
       - pg_data:/var/lib/postgresql/data
 
+  # -- observability (profile: obs) ---------------------------------------------------
+
+  # OTLP in (the API/worker/web export here: OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318)
+  # -> traces to Tempo, OTLP logs to Loki.
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.164.0
+    profiles: [obs]
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "127.0.0.1:${OTLP_HTTP_PORT:-4318}:4318"
+      - "127.0.0.1:${OTLP_GRPC_PORT:-4317}:4317"
+    depends_on: [tempo, loki]
+
+  # Scrapes the API on the host (host.docker.internal:8000/metrics) with METRICS_TOKEN as
+  # the bearer token and evaluates the SLO recording rules and alerts in grafana/alerts.yaml.
+  prometheus:
+    image: prom/prometheus:v3.13.5
+    profiles: [obs]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=31d # the SLO window is 30 days
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./grafana/alerts.yaml:/etc/prometheus/rules/alerts.yaml:ro
+      - prometheus_data:/prometheus
+    secrets:
+      - metrics_token
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # Linux; Docker Desktop resolves it already
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9190}:9090"
+    depends_on: [alertmanager]
+
+  alertmanager:
+    image: prom/alertmanager:v0.34.2
+    profiles: [obs]
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--cluster.listen-address="]
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9193}:9093"
+
+  tempo:
+    image: grafana/tempo:2.10.10
+    profiles: [obs]
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./tempo.yaml:/etc/tempo.yaml:ro
+      - tempo_data:/var/tempo
+    ports:
+      - "127.0.0.1:${TEMPO_PORT:-3200}:3200"
+
+  loki:
+    image: grafana/loki:3.7.9
+    profiles: [obs]
+    command: ["-config.file=/etc/loki/config.yaml"]
+    volumes:
+      - ./loki.yaml:/etc/loki/config.yaml:ro
+      - loki_data:/loki
+    ports:
+      - "127.0.0.1:${LOKI_PORT:-3100}:3100"
+
+  # Datasources, dashboards (grafana/dashboards/*.json) and the Alertmanager datasource
+  # are provisioned from grafana/provisioning; the alert rules live in Prometheus.
+  grafana:
+    image: grafana/grafana:13.0.12
+    profiles: [obs]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/overview.json
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3300}:3000"
+    depends_on: [prometheus, tempo, loki, alertmanager]
+
+secrets:
+  # The API's METRICS_TOKEN (export it, or put it in the repo-root .env that make up-obs
+  # loads), read when the container starts. Set one: the API's token-less dev mode only
+  # answers loopback clients, and a scrape from a container is not guaranteed to be one.
+  metrics_token:
+    environment: METRICS_TOKEN
+
 volumes:
   qdrant_data:
   pg_data:
+  prometheus_data:
+  tempo_data:
+  loki_data:
+  grafana_data:

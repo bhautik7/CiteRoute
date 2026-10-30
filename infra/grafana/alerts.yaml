@@ -1,0 +1,289 @@
+# DocAIRAG SLO recording rules and alerts, in Prometheus rule-file format.
+#
+# Why this format (not Grafana-managed provisioning): one compact file that the local
+# Prometheus loads as is, that promtool checks and unit-tests (alerts.test.yaml, run by
+# infra/validate.sh), and that Grafana Cloud accepts unchanged: `mimirtool rules load` puts
+# it in the stack's hosted Prometheus (Mimir) ruler as data-source-managed rules, and
+# Grafana's alerting UI can also import it as Grafana-managed rules. See docs/slos.md.
+#
+# Every alert has `severity` (page | ticket), summary, description and a runbook_url to
+# docs/runbooks/<alert-name-in-kebab-case>.md (enforced by infra/validate.sh). SLO alerts
+# also carry `slo` so Alertmanager can inhibit a ticket while the same SLO is paging.
+#
+# SLIs (docs/slos.md has the targets, the math and the reasons for the event floors):
+#   availability  non-5xx share of user-facing requests (/metrics, /healthz* are never
+#                 counted by the API; route="unmatched" scanners and 404s are excluded)
+#   latency       share of chat answers whose time to first token is <= 5 s
+#   ingest        share of finished ingestions that did not fail (parse errors of
+#                 unparseable uploads are not counted as bad)
+
+groups:
+  # Error ratios per window: the inputs of the multi-window, multi-burn-rate alerts.
+  - name: docairag-slo-sli
+    interval: 30s
+    rules:
+      - record: slo:availability_errors:ratio_rate5m
+        expr: |
+          sum(rate(http_requests_total{job="docairag",route!="unmatched",status=~"5.."}[5m]))
+          / sum(rate(http_requests_total{job="docairag",route!="unmatched"}[5m]))
+      - record: slo:availability_errors:ratio_rate30m
+        expr: |
+          sum(rate(http_requests_total{job="docairag",route!="unmatched",status=~"5.."}[30m]))
+          / sum(rate(http_requests_total{job="docairag",route!="unmatched"}[30m]))
+      - record: slo:availability_errors:ratio_rate1h
+        expr: |
+          sum(rate(http_requests_total{job="docairag",route!="unmatched",status=~"5.."}[1h]))
+          / sum(rate(http_requests_total{job="docairag",route!="unmatched"}[1h]))
+      - record: slo:availability_errors:ratio_rate6h
+        expr: |
+          sum(rate(http_requests_total{job="docairag",route!="unmatched",status=~"5.."}[6h]))
+          / sum(rate(http_requests_total{job="docairag",route!="unmatched"}[6h]))
+
+      - record: slo:latency_slow:ratio_rate5m
+        expr: |
+          1 - sum(rate(chat_ttft_seconds_bucket{job="docairag",le="5.0"}[5m]))
+          / sum(rate(chat_ttft_seconds_count{job="docairag"}[5m]))
+      - record: slo:latency_slow:ratio_rate30m
+        expr: |
+          1 - sum(rate(chat_ttft_seconds_bucket{job="docairag",le="5.0"}[30m]))
+          / sum(rate(chat_ttft_seconds_count{job="docairag"}[30m]))
+      - record: slo:latency_slow:ratio_rate1h
+        expr: |
+          1 - sum(rate(chat_ttft_seconds_bucket{job="docairag",le="5.0"}[1h]))
+          / sum(rate(chat_ttft_seconds_count{job="docairag"}[1h]))
+      - record: slo:latency_slow:ratio_rate6h
+        expr: |
+          1 - sum(rate(chat_ttft_seconds_bucket{job="docairag",le="5.0"}[6h]))
+          / sum(rate(chat_ttft_seconds_count{job="docairag"}[6h]))
+
+      # ingest_failures_total counts each document marked failed once, and the same run
+      # observes ingest_duration_seconds{outcome="failed"}; retries are not finished runs.
+      - record: slo:ingest_errors:ratio_rate5m
+        expr: |
+          sum(rate(ingest_failures_total{job="docairag",reason!="parse_error"}[5m]))
+          / sum(rate(ingest_duration_seconds_count{job="docairag",outcome=~"ready|failed"}[5m]))
+      - record: slo:ingest_errors:ratio_rate30m
+        expr: |
+          sum(rate(ingest_failures_total{job="docairag",reason!="parse_error"}[30m]))
+          / sum(rate(ingest_duration_seconds_count{job="docairag",outcome=~"ready|failed"}[30m]))
+      - record: slo:ingest_errors:ratio_rate1h
+        expr: |
+          sum(rate(ingest_failures_total{job="docairag",reason!="parse_error"}[1h]))
+          / sum(rate(ingest_duration_seconds_count{job="docairag",outcome=~"ready|failed"}[1h]))
+      - record: slo:ingest_errors:ratio_rate6h
+        expr: |
+          sum(rate(ingest_failures_total{job="docairag",reason!="parse_error"}[6h]))
+          / sum(rate(ingest_duration_seconds_count{job="docairag",outcome=~"ready|failed"}[6h]))
+
+  # The 3-day windows change slowly; evaluating them every 5 minutes is plenty.
+  - name: docairag-slo-sli-long
+    interval: 5m
+    rules:
+      - record: slo:availability_errors:ratio_rate3d
+        expr: |
+          sum(rate(http_requests_total{job="docairag",route!="unmatched",status=~"5.."}[3d]))
+          / sum(rate(http_requests_total{job="docairag",route!="unmatched"}[3d]))
+      - record: slo:latency_slow:ratio_rate3d
+        expr: |
+          1 - sum(rate(chat_ttft_seconds_bucket{job="docairag",le="5.0"}[3d]))
+          / sum(rate(chat_ttft_seconds_count{job="docairag"}[3d]))
+      - record: slo:ingest_errors:ratio_rate3d
+        expr: |
+          sum(rate(ingest_failures_total{job="docairag",reason!="parse_error"}[3d]))
+          / sum(rate(ingest_duration_seconds_count{job="docairag",outcome=~"ready|failed"}[3d]))
+
+  # Multi-window, multi-burn-rate alerts (Google SRE workbook, ch. 5). Burn rate =
+  # error ratio / error budget. Page: 14.4x over 1h (2% of a 30-day budget gone) confirmed
+  # by 5m, or 6x over 6h (5% gone) confirmed by 30m. Ticket: 1x over 3d (10% gone)
+  # confirmed by 6h. The short window makes an alert stop soon after the burn stops. The
+  # `and on() ... >=` floors keep a handful of requests from paging on a quiet demo.
+  - name: docairag-slo-alerts
+    rules:
+      # availability: SLO 99% -> budget 0.01
+      - alert: SLOAvailabilityBurnPage
+        expr: |
+          (
+            slo:availability_errors:ratio_rate1h > (14.4 * 0.01)
+            and slo:availability_errors:ratio_rate5m > (14.4 * 0.01)
+            and on() sum(increase(http_requests_total{job="docairag",route!="unmatched"}[1h])) >= 20
+          )
+          or
+          (
+            slo:availability_errors:ratio_rate6h > (6 * 0.01)
+            and slo:availability_errors:ratio_rate30m > (6 * 0.01)
+            and on() sum(increase(http_requests_total{job="docairag",route!="unmatched"}[6h])) >= 50
+          )
+        for: 2m
+        labels:
+          severity: page
+          slo: availability
+        annotations:
+          summary: API availability error budget is burning fast
+          description: '{{ $value | humanizePercentage }} of user-facing API requests are failing with 5xx (SLO: 99% succeed over 30 days; this burns 2% or more of the monthly budget per hour).'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-availability-burn-page.md
+      - alert: SLOAvailabilityBurnTicket
+        expr: |
+          slo:availability_errors:ratio_rate3d > (1 * 0.01)
+          and slo:availability_errors:ratio_rate6h > (1 * 0.01)
+          and on() sum(increase(http_requests_total{job="docairag",route!="unmatched"}[3d])) >= 100
+        for: 15m
+        labels:
+          severity: ticket
+          slo: availability
+        annotations:
+          summary: API availability error budget is burning faster than it refills
+          description: '{{ $value | humanizePercentage }} of user-facing API requests failed with 5xx over 3 days (SLO allows 1%).'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-availability-burn-ticket.md
+
+      # latency: SLO 95% of chat answers start within 5 s -> budget 0.05
+      - alert: SLOLatencyBurnPage
+        expr: |
+          (
+            slo:latency_slow:ratio_rate1h > (14.4 * 0.05)
+            and slo:latency_slow:ratio_rate5m > (14.4 * 0.05)
+            and on() sum(increase(chat_ttft_seconds_count{job="docairag"}[1h])) >= 10
+          )
+          or
+          (
+            slo:latency_slow:ratio_rate6h > (6 * 0.05)
+            and slo:latency_slow:ratio_rate30m > (6 * 0.05)
+            and on() sum(increase(chat_ttft_seconds_count{job="docairag"}[6h])) >= 30
+          )
+        for: 2m
+        labels:
+          severity: page
+          slo: latency
+        annotations:
+          summary: Chat time-to-first-token error budget is burning fast
+          description: '{{ $value | humanizePercentage }} of chat answers took more than 5 s to the first token (SLO: 95% within 5 s over 30 days).'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-latency-burn-page.md
+      - alert: SLOLatencyBurnTicket
+        expr: |
+          slo:latency_slow:ratio_rate3d > (1 * 0.05)
+          and slo:latency_slow:ratio_rate6h > (1 * 0.05)
+          and on() sum(increase(chat_ttft_seconds_count{job="docairag"}[3d])) >= 50
+        for: 15m
+        labels:
+          severity: ticket
+          slo: latency
+        annotations:
+          summary: Chat time-to-first-token is slower than the SLO allows
+          description: '{{ $value | humanizePercentage }} of chat answers took more than 5 s to the first token over 3 days (SLO allows 5%).'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-latency-burn-ticket.md
+
+      # ingest: SLO 99% of finished ingestions succeed -> budget 0.01
+      - alert: SLOIngestBurnPage
+        expr: |
+          (
+            slo:ingest_errors:ratio_rate1h > (14.4 * 0.01)
+            and slo:ingest_errors:ratio_rate5m > (14.4 * 0.01)
+            and on() sum(increase(ingest_duration_seconds_count{job="docairag",outcome=~"ready|failed"}[1h])) >= 10
+          )
+          or
+          (
+            slo:ingest_errors:ratio_rate6h > (6 * 0.01)
+            and slo:ingest_errors:ratio_rate30m > (6 * 0.01)
+            and on() sum(increase(ingest_duration_seconds_count{job="docairag",outcome=~"ready|failed"}[6h])) >= 20
+          )
+        for: 2m
+        labels:
+          severity: page
+          slo: ingest
+        annotations:
+          summary: Document ingestion error budget is burning fast
+          description: '{{ $value | humanizePercentage }} of finished ingestions failed (parse errors excluded; SLO: 99% succeed over 30 days).'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-ingest-burn-page.md
+      - alert: SLOIngestBurnTicket
+        expr: |
+          slo:ingest_errors:ratio_rate3d > (1 * 0.01)
+          and slo:ingest_errors:ratio_rate6h > (1 * 0.01)
+          and on() sum(increase(ingest_duration_seconds_count{job="docairag",outcome=~"ready|failed"}[3d])) >= 50
+        for: 15m
+        labels:
+          severity: ticket
+          slo: ingest
+        annotations:
+          summary: Document ingestion failures exceed the SLO
+          description: '{{ $value | humanizePercentage }} of finished ingestions failed over 3 days (parse errors excluded; SLO allows 1%).'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-ingest-burn-ticket.md
+
+  # Symptom alerts: causes the SLOs see late or not at all (a sources-only answer is a 200).
+  - name: docairag-symptoms
+    rules:
+      - alert: ApiTargetDown
+        expr: up{job="docairag"} == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: Prometheus cannot scrape the DocAIRAG API
+          description: 'The scrape of {{ $labels.instance }} has failed for 5 minutes: the API is down, asleep, or rejecting the metrics token. Every other alert is blind meanwhile.'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/api-target-down.md
+
+      # Every chat answer is sources-only: the whole LLM chain failed or every circuit is open.
+      - alert: LLMAllProvidersDown
+        expr: |
+          sum(increase(rag_degraded_total{job="docairag",reason="all_providers_down"}[10m])) >= 3
+          or
+          count(llm_circuit_open{job="docairag"} == 1) == count(llm_circuit_open{job="docairag"})
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: No LLM provider is answering; chat returns sources only
+          description: 'Sources-only answers or circuit breakers show every LLM provider failing (value {{ $value }}). Users get retrieved passages without a generated answer.'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/llm-all-providers-down.md
+
+      # Open more than half of the last 15 minutes (a breaker half-opens to probe, so the
+      # gauge flaps while a provider is down).
+      - alert: LLMCircuitOpen
+        expr: max by (provider) (avg_over_time(llm_circuit_open{job="docairag"}[15m])) > 0.5
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'LLM circuit breaker for {{ $labels.provider }} keeps opening'
+          description: 'The {{ $labels.provider }} circuit was open {{ $value | humanizePercentage }} of the last 15 minutes; calls fall back to the next provider (slower, other model).'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/llm-circuit-open.md
+
+      - alert: RAGDegradedAnswersHigh
+        expr: |
+          sum by (reason) (increase(rag_degraded_total{job="docairag"}[15m]))
+          / on() group_left()
+          sum(increase(http_requests_total{job="docairag",route="/chat/stream",status="200"}[15m]))
+          > 0.1
+          and on()
+          sum(increase(http_requests_total{job="docairag",route="/chat/stream",status="200"}[15m])) >= 5
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'Many chat answers are degraded ({{ $labels.reason }})'
+          description: '{{ $value | humanizePercentage }} of chat answers in the last 15 minutes were degraded with reason {{ $labels.reason }} (all_providers_down: sources only; sparse_only: keyword-only retrieval).'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/rag-degraded-answers-high.md
+
+      # Tasks are waiting and no ingestion run (any outcome) finished for 30 minutes.
+      # Needs the worker's metrics on the API's /metrics (PROMETHEUS_MULTIPROC_DIR): without
+      # them the "no completions" half is always true.
+      - alert: IngestQueueStuck
+        expr: |
+          max(queue_depth{job="docairag"}) > 0
+          and on()
+          (sum(increase(ingest_duration_seconds_count{job="docairag"}[30m])) or on() vector(0)) == 0
+        for: 15m
+        labels:
+          severity: page
+        annotations:
+          summary: Ingestion queue is not draining
+          description: '{{ $value }} ingestion task(s) are waiting and no ingestion run has finished for 45 minutes: the worker is down or stuck.'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/ingest-queue-stuck.md
+
+      - alert: RateLimitSurge
+        expr: sum by (route) (increase(rate_limited_total{job="docairag"}[10m])) > 30
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'Surge of rate-limited requests on the {{ $labels.route }} limit'
+          description: '{{ $value | humanize }} requests were rejected with 429 by the {{ $labels.route }} limit in 10 minutes: abuse, a misbehaving client, or a limit set too low.'
+          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/rate-limit-surge.md
