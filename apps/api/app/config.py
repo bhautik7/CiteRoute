@@ -55,6 +55,36 @@ class Settings(BaseSettings):
     rerank_timeout_seconds: float = 10.0
     local_rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
 
+    # Routing (app.routing): score = P(strong model wins); >= threshold -> strong tier.
+    # "heuristic" (default, no deps) or "routellm" (optional lm-sys package; MF router).
+    router_backend: str = "heuristic"
+    router_threshold: float = 0.5  # applies to the configured backend
+    router_heuristic_threshold: float = 0.5  # used when routellm fails over to heuristic
+    routellm_router: str = "mf"
+    routellm_checkpoint: str = "routellm/mf_gpt4_augmented"
+
+    # LLM generation (app.llm): plain httpx against Gemini and Groq REST APIs.
+    # strong: gemini_strong -> groq_strong -> weak chain; weak: groq_weak -> gemini_weak
+    groq_api_key: str = ""
+    gemini_strong_model: str = "gemini-2.5-flash"
+    gemini_weak_model: str = "gemini-2.5-flash-lite"
+    groq_strong_model: str = "llama-3.3-70b-versatile"
+    groq_weak_model: str = "llama-3.1-8b-instant"
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    llm_connect_timeout_seconds: float = 5.0
+    llm_first_token_timeout_seconds: float = 20.0  # includes connect + time-to-first-token
+    llm_stream_idle_timeout_seconds: float = 30.0  # max gap between tokens once streaming
+    llm_total_timeout_seconds: float = 45.0  # whole chain, until the first token
+    llm_max_output_tokens: int = 1024
+    llm_max_retries: int = 1  # per target, on 429/5xx/timeouts (then fall back)
+    llm_backoff_base_seconds: float = 0.5
+    llm_max_retry_after_seconds: float = 5.0
+    llm_breaker_failure_threshold: int = 2
+    llm_breaker_cooldown_seconds: float = 30.0
+    llm_breaker_auth_cooldown_seconds: float = 600.0  # after 401/403
+    chaos_llm_fail_rate: float = 0.0  # fault injection (Task 17); 0.0 disables
+
     @property
     def sqlalchemy_url(self) -> str:
         """DATABASE_URL normalised to the psycopg (v3) driver for SQLAlchemy."""
