@@ -210,13 +210,15 @@ class VectorStore:
         )
 
     def search(
-        self, dense: list[float], sparse: SparseVec, workspace: str, limit: int = 30
+        self, dense: list[float] | None, sparse: SparseVec, workspace: str, limit: int = 30
     ) -> list[Hit]:
         if not workspace:
             raise ValueError("workspace is required for search")
         flt = models.Filter(must=[_match("workspace", workspace)])
         candidates = max(limit * 2, 50)
-        prefetch = [models.Prefetch(query=dense, using=DENSE, filter=flt, limit=candidates)]
+        prefetch: list[models.Prefetch] = []
+        if dense is not None:
+            prefetch.append(models.Prefetch(query=dense, using=DENSE, filter=flt, limit=candidates))
         if sparse.indices:
             prefetch.append(
                 models.Prefetch(
@@ -226,6 +228,8 @@ class VectorStore:
                     limit=candidates,
                 )
             )
+        if not prefetch:
+            return []  # sparse-only search with no query terms
         result = self._call(
             lambda: self.client.query_points(
                 self.collection,

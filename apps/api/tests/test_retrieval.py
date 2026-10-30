@@ -100,3 +100,42 @@ def test_rewriter_failure_or_blank_falls_back_to_original_query() -> None:
 
     Retriever(rewriter=rewriter, reranker=spy).retrieve("alpha", _history(), "owner")
     assert spy.calls[0][0] == "alpha"
+
+
+def test_embedder_failure_falls_back_to_sparse_only(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    _index("owner", ["zebra crossing rules"])
+    _index("demo", ["zebra crossing demo"])
+
+    class Boom:
+        def embed_query(self, text: str) -> list[float]:
+            raise embeddings.EmbeddingUnavailable("down")
+
+    monkeypatch.setattr(embeddings, "get_embedder", lambda: Boom())
+    hits = Retriever(reranker=SpyReranker()).retrieve("zebra", [], "owner")
+    assert [h.text for h in hits] == ["zebra crossing rules"]
+
+
+def test_sparse_only_search_filters_workspace_and_empty_tokens() -> None:
+    _index("owner", ["zebra one"])
+    _index("demo", ["zebra two"])
+    store = vectorstore.get_vector_store()
+    hits = store.search(None, sparse.encode("zebra"), "demo")
+    assert [h.text for h in hits] == ["zebra two"]
+    assert store.search(None, sparse.encode("!!!"), "demo") == []
+
+
+def test_embedder_failure_and_no_tokens_returns_empty(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    class Boom:
+        def embed_query(self, text: str) -> list[float]:
+            raise embeddings.EmbeddingError("bad")
+
+    monkeypatch.setattr(embeddings, "get_embedder", lambda: Boom())
+    assert Retriever(reranker=SpyReranker()).retrieve("!!!", [], "owner") == []
+
+
+def test_invalid_candidates_or_top_k_rejected() -> None:
+    import pytest
+
+    for kwargs in ({"candidates": 0}, {"top_k": 0}, {"top_k": -1}):
+        with pytest.raises(ValueError):
+            Retriever(reranker=SpyReranker(), **kwargs)  # type: ignore[arg-type]

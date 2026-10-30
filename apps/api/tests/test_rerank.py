@@ -155,3 +155,126 @@ def test_lexical_scorer_prefers_overlap() -> None:
 def test_rerank_empty_hits_makes_no_calls() -> None:
     r = _reranker(lambda req: pytest.fail("called"), api_key=KEY, local_scorer=_no_local)
     assert r.rerank("q", []) == []
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def test_cohere_client_is_reused() -> None:
+    r = Reranker(api_key=KEY, local_scorer=_no_local, sleep=lambda s: None)
+    r._client = httpx.Client(transport=httpx.MockTransport(_cohere_ok))
+    first = r._client
+    r.rerank("q", HITS)
+    r.rerank("q", HITS)
+    assert r._client is first
+
+
+def test_default_client_created_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[httpx.Client] = []
+    real = httpx.Client
+
+    def factory(*a: object, **k: object) -> httpx.Client:
+        c = real(transport=httpx.MockTransport(_cohere_ok))
+        made.append(c)
+        return c
+
+    monkeypatch.setattr(httpx, "Client", factory)
+    r = Reranker(api_key=KEY, local_scorer=_no_local, sleep=lambda s: None)
+    r.rerank("q", HITS)
+    r.rerank("q", HITS)
+    assert len(made) == 1
+
+
+def test_local_stage_cooldown_after_failure() -> None:
+    clock = _Clock()
+    calls: list[int] = []
+
+    def local(q: str, texts: list[str]) -> list[float]:
+        calls.append(1)
+        raise ImportError("no fastembed")
+
+    r = Reranker(api_key="", local_scorer=local, clock=clock)
+    r.rerank("q", HITS)
+    r.rerank("q", HITS)
+    assert len(calls) == 1
+    assert r.last_used == "lexical"
+    clock.t += 301
+    r.rerank("q", HITS)
+    assert len(calls) == 2
+
+
+def test_cohere_circuit_breaker_and_recovery() -> None:
+    clock = _Clock()
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(500)
+
+    r = Reranker(
+        api_key=KEY,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        local_scorer=lambda q, t: [1.0] * len(t),
+        sleep=lambda s: None,
+        clock=clock,
+    )
+    r.rerank("q", HITS)
+    n = len(calls)
+    r.rerank("q", HITS)
+    assert len(calls) == n  # breaker open: transport not hit
+    clock.t += 61
+    r.rerank("q", HITS)
+    assert len(calls) > n
+
+
+def test_cohere_auth_failure_disables_until_restart() -> None:
+    clock = _Clock()
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(401)
+
+    r = Reranker(
+        api_key=KEY,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        local_scorer=lambda q, t: [1.0] * len(t),
+        clock=clock,
+    )
+    r.rerank("q", HITS)
+    clock.t += 100000
+    r.rerank("q", HITS)
+    assert len(calls) == 1
+
+
+def test_fastembed_scorer_lazy_single_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from app.rerank import FastembedScorer
+
+    loads: list[str] = []
+
+    class FakeEncoder:
+        def __init__(self, model_name: str) -> None:
+            loads.append(model_name)
+
+        def rerank(self, query: str, texts: list[str]) -> list[object]:
+            return [1, 2][: len(texts)]
+
+    mod = types.ModuleType("fastembed.rerank.cross_encoder")
+    mod.TextCrossEncoder = FakeEncoder  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fastembed", types.ModuleType("fastembed"))
+    monkeypatch.setitem(sys.modules, "fastembed.rerank", types.ModuleType("fastembed.rerank"))
+    monkeypatch.setitem(sys.modules, "fastembed.rerank.cross_encoder", mod)
+    scorer = FastembedScorer("m")
+    assert loads == []
+    out = scorer("q", ["a", "b"])
+    scorer("q", ["a", "b"])
+    assert loads == ["m"]
+    assert out == [1.0, 2.0] and all(isinstance(x, float) for x in out)

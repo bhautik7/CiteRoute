@@ -30,13 +30,15 @@ from typing import Any, Protocol
 import httpx
 
 from app.config import get_settings
-from app.sparse import tokens
+from app.sparse import K1, B, tokens
 from app.vectorstore import Hit
 
 log = logging.getLogger(__name__)
 
 Scorer = Callable[[str, list[str]], list[float]]
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+COHERE_COOLDOWN_SECONDS = 60.0
+LOCAL_COOLDOWN_SECONDS = 300.0
 
 
 class RerankerLike(Protocol):
@@ -45,6 +47,10 @@ class RerankerLike(Protocol):
 
 class CohereError(RuntimeError):
     """Cohere rerank failed. Messages never include the API key."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def lexical_scorer(query: str, texts: list[str]) -> list[float]:
@@ -55,7 +61,6 @@ def lexical_scorer(query: str, texts: list[str]) -> list[float]:
         return [0.0] * len(texts)
     n = len(docs)
     avg_len = (sum(sum(d.values()) for d in docs) / n) or 1.0
-    k1, b = 1.2, 0.75
     scores: list[float] = []
     for d in docs:
         length = sum(d.values())
@@ -66,7 +71,7 @@ def lexical_scorer(query: str, texts: list[str]) -> list[float]:
                 continue
             df = sum(1 for other in docs if term in other)
             idf = math.log(1 + (n - df + 0.5) / (df + 0.5))
-            score += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * length / avg_len))
+            score += idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * length / avg_len))
         scores.append(score)
     return scores
 
@@ -96,6 +101,7 @@ class Reranker:
         local_scorer: Scorer | None = None,
         client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -104,6 +110,12 @@ class Reranker:
         self._local = local_scorer
         self._client = client
         self._sleep = sleep
+        self._clock = clock
+        self._cohere_skip_until = 0.0
+        self._cohere_disabled = False  # 401/403: bad key, skip until restart
+        self._local_skip_until = 0.0
+        # Diagnostic only (which stage served the latest call); not request-safe when the
+        # reranker is shared across threads.
         self.last_used = ""
 
     # -- public ---------------------------------------------------------------------
@@ -112,10 +124,11 @@ class Reranker:
         if not hits:
             return []
         stages: list[tuple[str, Callable[[], list[Hit]]]] = []
-        if self._api_key:
+        now = self._clock()
+        if self._api_key and not self._cohere_disabled and now >= self._cohere_skip_until:
             stages.append(("cohere", lambda: self._cohere(query, hits, top_k)))
         local = self._local
-        if local is not None:
+        if local is not None and now >= self._local_skip_until:
             stages.append(("local", lambda: self._score_with(local, query, hits, top_k)))
         stages.append(("lexical", lambda: self._score_with(lexical_scorer, query, hits, top_k)))
         for name, run in stages:
@@ -123,6 +136,12 @@ class Reranker:
                 out = run()
             except Exception as exc:
                 # type only: messages could embed request details
+                if name == "cohere":
+                    self._cohere_skip_until = now + COHERE_COOLDOWN_SECONDS
+                    if isinstance(exc, CohereError) and exc.status in (401, 403):
+                        self._cohere_disabled = True
+                elif name == "local":
+                    self._local_skip_until = now + LOCAL_COOLDOWN_SECONDS
                 log.warning("reranker %s failed (%s); falling back", name, type(exc).__name__)
                 continue
             self.last_used = name
@@ -149,7 +168,9 @@ class Reranker:
             "top_n": min(top_k, len(hits)),
         }
         headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
-        client = self._client or httpx.Client()
+        if self._client is None:
+            self._client = httpx.Client()
+        client = self._client
         resp: httpx.Response | None = None
         for attempt in range(2):
             try:
@@ -165,7 +186,7 @@ class Reranker:
             break
         assert resp is not None
         if resp.status_code != 200:
-            raise CohereError(f"Cohere rerank returned HTTP {resp.status_code}")
+            raise CohereError(f"Cohere rerank returned HTTP {resp.status_code}", resp.status_code)
         try:
             results = resp.json()["results"]
             out = [
