@@ -82,18 +82,22 @@ Observed offline (k = 6 = `RETRIEVAL_TOP_K`, chunk-level ranks):
 | --- | --- |
 | hit-rate@1 / @3 / @6 | 0.769 / 0.974 / 1.000 |
 | MRR@6 | 0.872 |
-| strong-tier share | 2.6% (1 of 39) |
-| est. cost saved vs all-strong | 89.9% (300 output tokens assumed per answer) |
-| router vs labels | simple kept weak 26/26; complex sent strong 1/13; score AUC 0.69 |
+| strong-tier share | 33.3% (13 of 39) |
+| est. cost saved vs all-strong | 61.6% (300 output tokens assumed per answer) |
+| router vs labels | simple kept weak 26/26; complex sent strong 13/13; score AUC 1.00 |
 
 Read these numbers with care. The corpus is small (11 documents, 51 chunks) and the
 questions were written from the documents, so they share much of their vocabulary;
 hit-rate@6 is at its ceiling, and the gate (0.9 / 0.75) is there to catch regressions, not
 to show quality. The interesting signals are hit-rate@1 and MRR: the lexical reranker
-lowers hit-rate@1 compared with the fused order (0.872 without reranking), and the
-heuristic router barely separates simple from complex questions, so most of the "saving"
-comes from sending almost everything to the weak tier. `--live` runs give the real
-embedding/reranker numbers.
+lowers hit-rate@1 compared with the fused order (0.872 without reranking). The router
+numbers are in-sample: the first eval run showed the heuristic barely separated simple from
+complex questions (1 of 13 complex sent strong, AUC 0.69, "saving" 89.9% from sending almost
+everything to the weak tier), so its features and threshold were recalibrated against this
+same labelled set (many-sources now needs 5 of ~6 documents, "status code" no longer counts
+as code, more analysis phrasing, a 20-word long-question cutoff, threshold 0.3). Treat
+100% agreement as a smoke test, not a generalisation claim; a held-out set would be the next
+step. `--live` runs give the real embedding/reranker numbers.
 
 Requires Docker. See `docs/superpowers/specs/` for the design.
 

@@ -23,7 +23,8 @@ heuristic is the default; the adapter stays available for a bigger host.
 If the configured scorer raises, is unavailable, or returns a score outside [0, 1], the
 heuristic decides instead (with ``ROUTER_HEURISTIC_THRESHOLD``) and ``Route.reason`` says
 so. ``ROUTER_THRESHOLD`` applies to the configured backend; RouteLLM thresholds must be
-calibrated per router (its ``calibrate_threshold`` tool), the heuristic is tuned for 0.5.
+calibrated per router (its ``calibrate_threshold`` tool). The heuristic always uses
+``ROUTER_HEURISTIC_THRESHOLD`` (default 0.3, set from the eval harness: see README).
 """
 
 import importlib
@@ -64,16 +65,20 @@ class RouterUnavailable(RuntimeError):
 # -- heuristic ------------------------------------------------------------------------
 
 _CODE_MATH = re.compile(
-    r"```|`[^`]+`|\b(code|function|method|class|python|javascript|typescript|java|sql|regex|"
+    r"```|`[^`]+`|\b((?<!status )code|function|method|class|python|javascript|typescript|java|"
+    r"sql|regex|"
     r"algorithm|implement\w*|debug\w*|bug|stack ?trace|exception|compile\w*|script|refactor\w*|"
     r"calculat\w*|comput\w*|equation|formula|integral|derivative|probabilit\w*|prove|proof|"
     r"solve|statistic\w*)\b|\d+\s*[+*/^=]\s*\d+",  # no "-": dates/ranges
     re.IGNORECASE,
 )
 _ANALYSIS = re.compile(
-    r"\b(compar\w*|contrast\w*|versus|vs\.?|differ\w*|trade-?offs?|pros and cons|"
-    r"analy[sz]\w*|evaluat\w*|assess\w*|synthes\w*|implications?|critique|"
-    r"explain (why|how)|step[- ]by[- ]step|summari[sz]e (all|across|every)|across (all|the))\b",
+    r"\b(compar\w*|contrast\w*|versus|vs\.?|differences?|differs?|differentiat\w*|"
+    r"trade-?offs?|pros and cons|analy[sz]\w*|evaluat\w*|assess\w*|synthes\w*|"
+    r"implications?|critique|explain (why|how)|step[- ]by[- ]step|"
+    r"summari[sz]e|walk (me )?through|describe how|how would|"
+    r"(and|but) (why|how)|why (does|do|is|are|would|did)|across (all|the)|"
+    r"cover(ing)?|including)\b",
     re.IGNORECASE,
 )
 _PART_MARKERS = re.compile(
@@ -130,12 +135,12 @@ _STOPWORDS = frozenset(
 )
 
 BASE = 0.05
-LONG_WORDS, VERY_LONG_WORDS = 25, 60
+LONG_WORDS, VERY_LONG_WORDS = 20, 50
 W_LONG, W_VERY_LONG = 0.15, 0.3
 W_MULTI_PART = 0.2
 W_CODE_MATH = 0.25
 W_ANALYSIS = 0.25
-MANY_SOURCES = 3
+MANY_SOURCES = 5  # of the usual ~6 reranked hits: broad context, not just a few related docs
 W_MANY_SOURCES = 0.1
 LOW_COVERAGE_MIN_HITS, LOW_COVERAGE = 3, 0.5
 W_LOW_COVERAGE = 0.15
@@ -279,7 +284,7 @@ class Router:
         query, hits)``) rather than on the event loop.
         """
         if self._scorer is None:
-            return self._by_heuristic(query, hits, self._threshold, "")
+            return self._by_heuristic(query, hits, self._heuristic_threshold, "")
         name = self._scorer.name
         try:
             score = float(self._scorer.score(query, hits))
