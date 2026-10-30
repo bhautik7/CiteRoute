@@ -14,14 +14,16 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
+from redis import exceptions as redis_exceptions
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import db, embeddings, storage, vectorstore
+from app import db, embeddings, redis_client, storage, vectorstore
 from app.db import Base, get_db
 from app.embeddings import FakeEmbedder
 from app.main import app
+from app.redis_client import RedisGuard
 from app.storage import LocalObjectStore
 from app.vectorstore import VectorStore
 
@@ -85,6 +87,97 @@ def vector_store(monkeypatch: pytest.MonkeyPatch) -> VectorStore:
     store = VectorStore(QdrantClient(":memory:"), collection="chunks", dim=TEST_EMBEDDING_DIM)
     monkeypatch.setattr(vectorstore, "get_vector_store", lambda: store)
     return store
+
+
+class FakePipeline:
+    def __init__(self, redis: "FakeRedis") -> None:
+        self._redis = redis
+        self._ops: list[tuple[str, tuple[Any, ...]]] = []
+
+    def incr(self, name: str) -> "FakePipeline":
+        self._ops.append(("incr", (name,)))
+        return self
+
+    def expire(self, name: str, time: int) -> "FakePipeline":
+        self._ops.append(("expire", (name, time)))
+        return self
+
+    def execute(self) -> list[Any]:
+        self._redis.round_trip()  # one network round trip for the whole pipeline
+        return [getattr(self._redis, f"_{op}")(*args) for op, args in self._ops]
+
+
+class FakeRedis:
+    """In-memory stand-in for the redis-py client (the subset the app uses).
+
+    ``now`` is a settable clock for TTLs; ``down = True`` makes every call raise like an
+    unreachable server; ``round_trips`` counts network round trips (a pipeline is one).
+    """
+
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+        self.down = False
+        self.round_trips = 0
+        self._data: dict[str, tuple[bytes, float | None]] = {}
+
+    def round_trip(self) -> None:
+        self.round_trips += 1
+        if self.down:
+            raise redis_exceptions.ConnectionError("connection refused")
+
+    def _live(self, name: str) -> bytes | None:
+        item = self._data.get(name)
+        if item is None:
+            return None
+        value, expires = item
+        if expires is not None and expires <= self.now:
+            del self._data[name]
+            return None
+        return value
+
+    def _incr(self, name: str) -> int:
+        current = self._live(name)
+        value = int(current or b"0") + 1
+        expires = self._data[name][1] if current is not None else None
+        self._data[name] = (str(value).encode(), expires)
+        return value
+
+    def _expire(self, name: str, time: int) -> bool:
+        value = self._live(name)
+        if value is None:
+            return False
+        self._data[name] = (value, self.now + time)
+        return True
+
+    def ttl(self, name: str) -> float | None:
+        if self._live(name) is None:
+            return None
+        return self._data[name][1]
+
+    def pipeline(self, transaction: bool = True) -> FakePipeline:
+        return FakePipeline(self)
+
+    def get(self, name: str) -> bytes | None:
+        self.round_trip()
+        return self._live(name)
+
+    def set(self, name: str, value: bytes, ex: int | None = None) -> bool:
+        self.round_trip()
+        self._data[name] = (value, None if ex is None else self.now + ex)
+        return True
+
+    def ping(self) -> bool:
+        self.round_trip()
+        return True
+
+
+@pytest.fixture(autouse=True)
+def fake_redis(monkeypatch: pytest.MonkeyPatch) -> FakeRedis:
+    """Every test gets a fresh in-memory Redis behind the rate limiter and cache."""
+    fake = FakeRedis()
+    guard = RedisGuard(fake, cooldown_s=30.0)
+    monkeypatch.setattr(redis_client, "get_redis_guard", lambda: guard)
+    return fake
 
 
 @pytest.fixture

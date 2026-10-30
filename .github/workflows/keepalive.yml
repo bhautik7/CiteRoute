@@ -1,0 +1,40 @@
+name: Keep-alive
+
+# Pings the deployed API so the free-tier Space does not go to sleep. The URL comes from
+# the repository variable KEEPALIVE_URL (Settings > Secrets and variables > Actions >
+# Variables), or a secret of the same name if the URL should stay private; e.g.
+# https://<user>-<space>.hf.space/healthz. Use the cheap /healthz (no database, Qdrant or
+# Redis calls), not /healthz/deep. Without either, the job skips with a notice.
+on:
+  schedule:
+    - cron: "*/10 * * * *" # GitHub may delay or drop scheduled runs under load
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: true
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping
+        env:
+          KEEPALIVE_URL: ${{ secrets.KEEPALIVE_URL || vars.KEEPALIVE_URL }}
+        run: |
+          if [ -z "$KEEPALIVE_URL" ]; then
+            echo "::notice::KEEPALIVE_URL is not set; skipping keep-alive ping"
+            exit 0
+          fi
+          # A cold Space can take a while to wake; retry instead of failing fast.
+          # The URL is not echoed (it may be a secret).
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 60 \
+            --retry 3 --retry-delay 10 --retry-all-errors "$KEEPALIVE_URL" || true)
+          echo "HTTP $code"
+          case "$code" in
+            2*|3*) ;;
+            *) echo "::warning::keep-alive ping failed (HTTP $code)"; exit 1 ;;
+          esac

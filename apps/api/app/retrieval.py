@@ -11,7 +11,7 @@ raises or returns blank text falls back to the original query.
 import logging
 from collections.abc import Callable
 
-from app import embeddings, sparse, vectorstore
+from app import cache, embeddings, sparse, vectorstore
 from app.config import get_settings
 from app.embeddings import EmbeddingError
 from app.models import Message
@@ -56,7 +56,8 @@ class Retriever:
                 log.warning("query rewrite failed (%s); using original", type(exc).__name__)
         dense: list[float] | None
         try:
-            dense = embeddings.get_embedder().embed_query(search_query)
+            # Redis-cached (workspace independent; a no-op without Redis, see app.cache)
+            dense = cache.cached_query_embedding(embeddings.get_embedder(), search_query)
         except EmbeddingError as exc:
             log.warning("embedding failed (%s); sparse-only search", type(exc).__name__)
             dense = None

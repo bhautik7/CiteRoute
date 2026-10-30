@@ -1,10 +1,11 @@
 import hmac
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 
 from app.auth import create_token
 from app.config import get_settings
+from app.ratelimit import limit_demo, limit_login
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -17,7 +18,7 @@ class TokenResponse(BaseModel):
     token: str
 
 
-@router.post("/login")
+@router.post("/login", dependencies=[Depends(limit_login)])
 def login(body: LoginRequest) -> TokenResponse:
     settings = get_settings()
     settings.validate_secrets()
@@ -26,6 +27,6 @@ def login(body: LoginRequest) -> TokenResponse:
     return TokenResponse(token=create_token("owner"))
 
 
-@router.post("/demo")
+@router.post("/demo", dependencies=[Depends(limit_demo)])
 def demo() -> TokenResponse:
     return TokenResponse(token=create_token("demo"))
