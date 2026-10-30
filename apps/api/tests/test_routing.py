@@ -142,3 +142,28 @@ def test_routellm_scorer_wraps_controller() -> None:
     assert seen["prompt"] == HARD
     assert seen["kwargs"]["routers"] == ["mf"]
     assert seen["kwargs"]["config"] == {"mf": {"checkpoint_path": "ckpt/x"}}
+
+
+def test_status_code_question_is_not_code_math() -> None:
+    _, why = HeuristicScorer().explain("Which HTTP status code is returned for a bad file?", [])
+    assert "code/math" not in why
+
+
+def test_walk_through_and_why_clauses_count_as_analysis() -> None:
+    scorer = HeuristicScorer()
+    for q in (
+        "Walk me through what happens when a file is uploaded.",
+        "How does the cache work, and why is it keyed by workspace?",
+    ):
+        assert "comparison/analysis" in scorer.explain(q, [])[1]
+
+
+def test_many_sources_needs_broad_context() -> None:
+    hits = [_hit(i, "x", doc=f"d{i % 3}") for i in range(6)]  # 3 documents
+    assert "many sources" not in HeuristicScorer().explain(EASY, hits)[1]
+
+
+def test_heuristic_only_router_uses_heuristic_threshold() -> None:
+    q = "Walk me through what happens when a file is uploaded."
+    assert Router(heuristic_threshold=0.3).route(q, []).tier == "strong"
+    assert Router(heuristic_threshold=0.9).route(q, []).tier == "weak"

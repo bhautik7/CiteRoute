@@ -62,7 +62,7 @@ class Settings(BaseSettings):
     # "heuristic" (default, no deps) or "routellm" (optional lm-sys package; MF router).
     router_backend: str = "heuristic"
     router_threshold: float = 0.5  # applies to the configured backend
-    router_heuristic_threshold: float = 0.5  # used when routellm fails over to heuristic
+    router_heuristic_threshold: float = 0.3  # the heuristic's own (and routellm failover)
     routellm_router: str = "mf"
     routellm_checkpoint: str = "routellm/mf_gpt4_augmented"
 
