@@ -180,3 +180,17 @@ def _pinned_leave_id() -> int:
 def test_sparse_encode_empty_text() -> None:
     vec = sparse.encode("  ... !!! ")
     assert vec.indices == [] and vec.values == []
+
+
+def test_negative_retry_after_is_clamped_to_zero() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "-5"}, json={})
+        return _ok(request)
+
+    embedder, slept = _gemini(httpx.MockTransport(handler))
+    embedder.embed_documents(["a"])
+    assert slept == [0.0]

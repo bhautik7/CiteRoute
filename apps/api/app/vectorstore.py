@@ -13,9 +13,10 @@ Qdrant errors are not caught here: they propagate so the ingestion task retries.
 """
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Any
+from functools import lru_cache, partial
+from typing import Any, TypeVar
 
 from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import UnexpectedResponse
@@ -28,6 +29,7 @@ DENSE = "dense"
 SPARSE = "sparse"
 UPSERT_BATCH = 128
 _POINT_NS = uuid.UUID("6f1c7a52-2c0e-4a8e-9a57-0d4f3b1e8c21")
+T = TypeVar("T")
 
 
 class VectorStoreError(RuntimeError):
@@ -51,6 +53,13 @@ def point_id(doc_id: str, ord: int) -> str:
 
 def _match(key: str, value: str) -> models.FieldCondition:
     return models.FieldCondition(key=key, match=models.MatchValue(value=value))
+
+
+def _collection_missing(exc: Exception) -> bool:
+    if isinstance(exc, UnexpectedResponse):
+        return exc.status_code == 404
+    # local (:memory:) mode raises ValueError("Collection ... not found")
+    return isinstance(exc, ValueError) and "not found" in str(exc).lower()
 
 
 class VectorStore:
@@ -109,6 +118,19 @@ class VectorStore:
         if not self._ready:
             self.ensure_collection()
 
+    def _call(self, op: Callable[[], T]) -> T:
+        """Run ``op``; if the collection vanished (e.g. dropped by hand), recreate it once
+        and retry."""
+        self._ensure()
+        try:
+            return op()
+        except (UnexpectedResponse, ValueError) as exc:
+            if not _collection_missing(exc):
+                raise
+            self._ready = False
+            self.ensure_collection()
+            return op()
+
     # -- writes -----------------------------------------------------------------------
 
     def upsert(
@@ -120,7 +142,12 @@ class VectorStore:
         sparse: list[SparseVec],
         *,
         title: str = "",
+        prune: bool = True,
     ) -> None:
+        """Write ``chunks`` (point ids are deterministic, so this overwrites). With
+        ``prune`` (default) the document's other points are then removed; pass
+        ``prune=False`` when upserting a document batch by batch and call
+        ``prune_document`` once at the end."""
         if not workspace:
             raise ValueError("workspace is required")
         if not len(chunks) == len(dense) == len(sparse):
@@ -131,7 +158,6 @@ class VectorStore:
                     f"dense vector dimension {len(vec)} does not match collection dimension "
                     f"{self.dim}"
                 )
-        self._ensure()
         points = [
             models.PointStruct(
                 id=point_id(doc_id, c.ord),
@@ -151,34 +177,43 @@ class VectorStore:
             for c, d, s in zip(chunks, dense, sparse, strict=True)
         ]
         for start in range(0, len(points), UPSERT_BATCH):
-            self.client.upsert(self.collection, points[start : start + UPSERT_BATCH], wait=True)
-        # drop points left over from an earlier, longer version of this document
-        keep: list[models.ExtendedPointId] = [p.id for p in points]
+            batch = points[start : start + UPSERT_BATCH]
+            self._call(partial(self.client.upsert, self.collection, batch, wait=True))
+        if prune:
+            self.prune_document(doc_id, keep_ords=[c.ord for c in chunks])
+
+    def prune_document(self, doc_id: str, keep_ords: list[int]) -> None:
+        """Delete the document's points except those for ``keep_ords`` (drops chunks
+        left over from an earlier, longer version of the document)."""
+        keep: list[models.ExtendedPointId] = [point_id(doc_id, o) for o in keep_ords]
         stale = models.Filter(
             must=[_match("doc_id", doc_id)],
             must_not=[models.HasIdCondition(has_id=keep)] if keep else None,
         )
-        self.client.delete(self.collection, models.FilterSelector(filter=stale), wait=True)
+        self._call(
+            lambda: self.client.delete(
+                self.collection, models.FilterSelector(filter=stale), wait=True
+            )
+        )
 
     def delete_document(self, doc_id: str) -> None:
-        self._ensure()
         selector = models.FilterSelector(filter=models.Filter(must=[_match("doc_id", doc_id)]))
-        self.client.delete(self.collection, selector, wait=True)
+        self._call(lambda: self.client.delete(self.collection, selector, wait=True))
 
     # -- reads ------------------------------------------------------------------------
 
     def count(self, *, doc_id: str | None = None, workspace: str | None = None) -> int:
-        self._ensure()
         must = [_match(k, v) for k, v in (("doc_id", doc_id), ("workspace", workspace)) if v]
         flt = models.Filter(must=list(must)) if must else None
-        return self.client.count(self.collection, count_filter=flt, exact=True).count
+        return self._call(
+            lambda: self.client.count(self.collection, count_filter=flt, exact=True).count
+        )
 
     def search(
         self, dense: list[float], sparse: SparseVec, workspace: str, limit: int = 30
     ) -> list[Hit]:
         if not workspace:
             raise ValueError("workspace is required for search")
-        self._ensure()
         flt = models.Filter(must=[_match("workspace", workspace)])
         candidates = max(limit * 2, 50)
         prefetch = [models.Prefetch(query=dense, using=DENSE, filter=flt, limit=candidates)]
@@ -191,13 +226,15 @@ class VectorStore:
                     limit=candidates,
                 )
             )
-        result = self.client.query_points(
-            self.collection,
-            prefetch=prefetch,
-            query=models.FusionQuery(fusion=models.Fusion.RRF),
-            query_filter=flt,
-            limit=limit,
-            with_payload=True,
+        result = self._call(
+            lambda: self.client.query_points(
+                self.collection,
+                prefetch=prefetch,
+                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                query_filter=flt,
+                limit=limit,
+                with_payload=True,
+            )
         )
         return [_hit(p) for p in result.points]
 

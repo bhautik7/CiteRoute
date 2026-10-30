@@ -40,6 +40,7 @@ class EmbeddingUnavailable(EmbeddingError):
 
 class Embedder(ABC):
     dim: int
+    batch_size: int = 100  # texts per embed_documents call made by the indexer
 
     @abstractmethod
     def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
@@ -123,7 +124,7 @@ class GeminiEmbedder(Embedder):
         if response is not None:
             retry_after = response.headers.get("Retry-After", "")
             try:
-                return min(float(retry_after), self.max_delay)
+                return max(0.0, min(float(retry_after), self.max_delay))
             except ValueError:
                 pass
         exp: float = self.base_delay * 2**attempt
@@ -166,8 +167,9 @@ class FakeEmbedder(Embedder):
     query identical to a chunk's text is its nearest neighbour.
     """
 
-    def __init__(self, dim: int = 32) -> None:
+    def __init__(self, dim: int = 32, batch_size: int = 100) -> None:
         self.dim = dim
+        self.batch_size = batch_size
 
     def _vector(self, text: str) -> list[float]:
         raw = b""

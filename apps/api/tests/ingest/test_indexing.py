@@ -8,10 +8,10 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from app import sparse
-from app.embeddings import EmbeddingUnavailable, FakeEmbedder
+from app.embeddings import EmbeddingError, EmbeddingUnavailable, FakeEmbedder
 from app.ingest.chunker import Chunk
 from app.models import Document
-from app.vectorstore import VectorStore
+from app.vectorstore import VectorStore, VectorStoreError
 from app.worker import tasks
 
 
@@ -130,3 +130,143 @@ def test_delete_endpoint_removes_points(client: TestClient, vector_store: Vector
     assert vector_store.count(doc_id=doc_id) >= 1
     assert client.delete(f"/documents/{doc_id}", headers=_headers(client)).status_code == 204
     assert vector_store.count(doc_id=doc_id) == 0
+
+
+def _chunk_list(n: int, prefix: str = "chunk") -> list[Chunk]:
+    return [Chunk(ord=i, text=f"{prefix} number {i}", heading_path=[]) for i in range(n)]
+
+
+def test_vanished_document_has_orphan_points_removed(
+    engine: Engine, vector_store: VectorStore
+) -> None:
+    doc = Document(id=uuid.uuid4(), workspace="owner", title="t")
+    tasks.embed_and_index(doc, _chunk_list(2))  # points left by a run that lost a DELETE race
+    assert vector_store.count(doc_id=str(doc.id)) == 2
+
+    tasks.run_ingestion(str(doc.id))  # row no longer exists
+
+    assert vector_store.count(doc_id=str(doc.id)) == 0
+
+
+def test_failure_on_second_batch_keeps_first_and_retry_is_clean(
+    vector_store: VectorStore, fake_embedder: FakeEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = Document(id=uuid.uuid4(), workspace="owner", title="t")
+    doc_id = str(doc.id)
+    monkeypatch.setattr(fake_embedder, "batch_size", 2)
+    tasks.embed_and_index(doc, _chunk_list(6, "old"))  # earlier, longer version
+    assert vector_store.count(doc_id=doc_id) == 6
+
+    real = fake_embedder.embed_documents
+    calls: list[int] = []
+
+    def fail_second(texts: list[str]) -> list[list[float]]:
+        calls.append(len(texts))
+        if len(calls) == 2:
+            raise EmbeddingUnavailable("429")
+        return real(texts)
+
+    monkeypatch.setattr(fake_embedder, "embed_documents", fail_second)
+    new = _chunk_list(5, "new")
+    with pytest.raises(EmbeddingUnavailable):
+        tasks.embed_and_index(doc, new)
+    assert calls == [2, 2]
+    stored = {
+        h.text
+        for h in vector_store.search(
+            fake_embedder.embed_query("x"), sparse.encode("new old number"), workspace="owner"
+        )
+    }
+    assert {"new number 0", "new number 1"} <= stored  # batch 1 already upserted
+
+    tasks.embed_and_index(doc, new)  # Celery retry
+    hits = vector_store.search(
+        fake_embedder.embed_query("x"), sparse.encode("new old number"), workspace="owner"
+    )
+    assert sorted(h.text for h in hits) == [c.text for c in new]  # no dupes, no stale
+    assert vector_store.count(doc_id=doc_id) == 5
+
+
+def _doc_row(engine: Engine, doc_id: str) -> Document | None:
+    with Session(engine) as s:
+        return s.get(Document, uuid.UUID(doc_id))
+
+
+@pytest.mark.parametrize(
+    ("target", "exc", "message"),
+    [
+        ("embed", EmbeddingError("API key AIza-secret not valid"), tasks.EMBEDDING_REJECTED),
+        ("upsert", VectorStoreError("dimension 16 vs 32 at http://qd"), tasks.STORE_MISCONFIGURED),
+    ],
+)
+def test_permanent_errors_fail_immediately_with_sanitised_reason(
+    client: TestClient,
+    engine: Engine,
+    vector_store: VectorStore,
+    fake_embedder: FakeEmbedder,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    exc: Exception,
+    message: str,
+) -> None:
+    calls = {"n": 0}
+
+    def boom(*args: object, **kwargs: object) -> None:
+        calls["n"] += 1
+        raise exc
+
+    if target == "embed":
+        monkeypatch.setattr(fake_embedder, "embed_documents", boom)
+    else:
+        monkeypatch.setattr(vector_store, "upsert", boom)
+    doc_id = _upload(client, "leave.md", SAMPLE)
+
+    assert calls["n"] == 1  # no Celery retry
+    row = _doc_row(engine, doc_id)
+    assert row is not None
+    assert row.status == "failed"
+    assert row.error == message
+    assert "secret" not in message and "http" not in message
+
+
+def test_embedding_unavailable_is_still_retried(
+    client: TestClient, engine: Engine, fake_embedder: FakeEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = {"n": 0}
+
+    def down(texts: list[str]) -> list[list[float]]:
+        calls["n"] += 1
+        raise EmbeddingUnavailable("quota")
+
+    monkeypatch.setattr(fake_embedder, "embed_documents", down)
+    doc_id = _upload(client, "leave.md", SAMPLE)
+    assert calls["n"] == tasks.MAX_RETRIES + 1
+    row = _doc_row(engine, doc_id)
+    assert row is not None and row.status == "failed"
+
+
+def test_delete_during_parse_skips_cleanly(
+    client: TestClient, engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ingest.parsers import parse as real_parse
+
+    indexed: list[str] = []
+    parses = {"n": 0}
+    monkeypatch.setattr(tasks, "index_chunks", lambda d, c: indexed.append(str(d.id)))
+
+    def parse_then_deleted(data: bytes, name: str, **kwargs: str) -> object:
+        parses["n"] += 1
+        parsed = real_parse(data, name, **kwargs)
+        with Session(engine) as s:
+            s.query(Document).delete()
+            s.commit()
+        return parsed
+
+    monkeypatch.setattr(tasks, "parse", parse_then_deleted)
+    retried: list[object] = []
+    monkeypatch.setattr(tasks.ingest_document, "retry", lambda **kw: retried.append(kw))
+    client.post("/documents", headers=_headers(client), files={"file": ("leave.md", SAMPLE)})
+
+    assert parses["n"] == 1
+    assert retried == []
+    assert indexed == []

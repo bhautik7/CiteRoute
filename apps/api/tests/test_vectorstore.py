@@ -153,3 +153,35 @@ def test_ensure_collection_fails_on_dimension_mismatch() -> None:
 def test_search_requires_workspace(store: VectorStore) -> None:
     with pytest.raises(ValueError, match="workspace"):
         store.search(embedder.embed_query("x"), sparse.encode("x"), workspace="")
+
+
+def test_operations_recreate_collection_deleted_mid_run(store: VectorStore) -> None:
+    doc_id = str(uuid.uuid4())
+    _index(store, "owner", doc_id, _chunks("before"))
+    store.client.delete_collection(store.collection)
+    assert _search(store, "before", workspace="owner") == []  # recreated, empty
+
+    store.client.delete_collection(store.collection)
+    _index(store, "owner", doc_id, _chunks("after"))
+    assert _search(store, "after", workspace="owner") == ["after"]
+
+    store.client.delete_collection(store.collection)
+    store.delete_document(doc_id)
+    assert store.count(doc_id=doc_id) == 0
+
+
+def test_upsert_without_prune_then_prune(store: VectorStore) -> None:
+    doc_id = str(uuid.uuid4())
+    _index(store, "owner", doc_id, _chunks("a", "b", "c"))
+    chunks = _chunks("a2")
+    store.upsert(
+        "owner",
+        doc_id,
+        chunks,
+        embedder.embed_documents(["a2"]),
+        [sparse.encode("a2")],
+        prune=False,
+    )
+    assert store.count(doc_id=doc_id) == 3
+    store.prune_document(doc_id, keep_ords=[0])
+    assert store.count(doc_id=doc_id) == 1
