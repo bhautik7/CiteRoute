@@ -174,3 +174,106 @@ export async function ingestUrl(url: string): Promise<IngestResult> {
 export async function deleteDocument(id: string): Promise<void> {
   await documentsFetch(`/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
+
+// ---- routing stats ---------------------------------------------------------------
+
+/** One UTC day of `GET /admin/routing-stats` (zero-filled days included). */
+export interface DayStats {
+  /** YYYY-MM-DD (UTC) */
+  date: string;
+  total: number;
+  strong: number;
+  weak: number;
+  /** answers that reached no model (no sources / retrieval-only) */
+  other: number;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+  baseline_cost_usd: number;
+  cost_saved_usd: number;
+}
+
+export interface StatsTotals {
+  answers: number;
+  strong: number;
+  weak: number;
+  other: number;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+  baseline_cost_usd: number;
+  cost_saved_usd: number;
+}
+
+/** `RoutingStatsOut` from the API: the caller's workspace only. */
+export interface RoutingStats {
+  days: number;
+  /** the all-strong baseline model the savings are measured against */
+  baseline_model: string;
+  /** strong / (strong + weak), 0..1 */
+  strong_share: number;
+  /** percent saved vs the all-strong baseline (negative when routing cost more) */
+  cost_saved_pct: number;
+  p95_latency_ms: number;
+  totals: StatsTotals;
+  /** oldest first */
+  by_day: DayStats[];
+}
+
+type JsonObject = Record<string, unknown>;
+
+const isJsonObject = (v: unknown): v is JsonObject =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const isNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+const COUNT_KEYS = ["strong", "weak", "other", "tokens_in", "tokens_out"] as const;
+const COST_KEYS = ["cost_usd", "baseline_cost_usd", "cost_saved_usd"] as const;
+
+/** Copies `keys` from `v` when every one is a finite number; null otherwise. */
+function pickNumbers<K extends string>(v: JsonObject, keys: readonly K[]): Record<K, number> | null {
+  const out = {} as Record<K, number>;
+  for (const k of keys) {
+    const n = v[k];
+    if (!isNumber(n)) return null;
+    out[k] = n;
+  }
+  return out;
+}
+
+function toDayStats(v: unknown): DayStats | null {
+  if (!isJsonObject(v) || typeof v.date !== "string") return null;
+  const nums = pickNumbers(v, ["total", ...COUNT_KEYS, ...COST_KEYS]);
+  return nums && { date: v.date, ...nums };
+}
+
+/**
+ * A typed `RoutingStats` for a well-formed response body; null when a required field is
+ * missing or not a finite number. Malformed `by_day` entries are dropped; unknown fields
+ * are ignored.
+ */
+export function parseRoutingStats(data: unknown): RoutingStats | null {
+  if (!isJsonObject(data) || !isJsonObject(data.totals) || !Array.isArray(data.by_day)) return null;
+  const top = pickNumbers(data, ["days", "strong_share", "cost_saved_pct", "p95_latency_ms"]);
+  const totals = pickNumbers(data.totals, ["answers", ...COUNT_KEYS, ...COST_KEYS]);
+  if (!top || !totals) return null;
+  return {
+    ...top,
+    baseline_model: typeof data.baseline_model === "string" ? data.baseline_model : "",
+    totals,
+    by_day: data.by_day.map(toDayStats).filter((d): d is DayStats => d !== null),
+  };
+}
+
+/** GET /admin/routing-stats: router and cost stats for the caller's workspace. */
+export async function getRoutingStats(days = 30, signal?: AbortSignal): Promise<RoutingStats> {
+  const res = await fetch(`${API_URL}/admin/routing-stats?days=${encodeURIComponent(days)}`, {
+    headers: { Accept: "application/json", ...authHeaders() },
+    signal,
+    cache: "no-store",
+  });
+  checkAuthorized(res);
+  if (!res.ok) throw await failure(res);
+  const stats = parseRoutingStats(await res.json());
+  if (!stats) throw new ApiError(res.status, "Malformed routing stats response");
+  return stats;
+}

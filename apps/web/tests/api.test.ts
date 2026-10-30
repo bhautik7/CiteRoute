@@ -5,9 +5,11 @@ import {
   ApiError,
   deleteDocument,
   demoLogin,
+  getRoutingStats,
   ingestUrl,
   listDocuments,
   login,
+  parseRoutingStats,
   streamChat,
   uploadDocument,
 } from "@/lib/api";
@@ -215,5 +217,91 @@ describe("documents api", () => {
     expect(getAuth()).toBeNull();
     expect(listener).toHaveBeenCalledTimes(1);
     unsubscribe();
+  });
+});
+
+describe("routing stats", () => {
+  const DAY = {
+    date: "2026-10-30",
+    total: 2,
+    strong: 1,
+    weak: 1,
+    other: 0,
+    tokens_in: 2000,
+    tokens_out: 400,
+    cost_usd: 0.000866,
+    baseline_cost_usd: 0.0016,
+    cost_saved_usd: 0.000734,
+  };
+  const TOTALS = {
+    answers: 2,
+    strong: 1,
+    weak: 1,
+    other: 0,
+    tokens_in: 2000,
+    tokens_out: 400,
+    cost_usd: 0.000866,
+    baseline_cost_usd: 0.0016,
+    cost_saved_usd: 0.000734,
+  };
+  const BODY = {
+    days: 1,
+    baseline_model: "gemini-2.5-flash",
+    strong_share: 0.5,
+    cost_saved_pct: 45.875,
+    p95_latency_ms: 900,
+    totals: TOTALS,
+    by_day: [DAY],
+  };
+
+  it("gets_stats_for_the_window_with_bearer_token", async () => {
+    setAuth("tok-1", "demo");
+    const fetchMock = vi.fn(async () => Response.json(BODY));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await getRoutingStats(7)).toEqual(BODY);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${API_URL}/admin/routing-stats?days=7`);
+    expect(new Headers(init.headers).get("Authorization")).toBe("Bearer tok-1");
+  });
+
+  it("parses_defensively", () => {
+    expect(parseRoutingStats(BODY)).toEqual(BODY);
+    expect(parseRoutingStats(null)).toBeNull();
+    expect(parseRoutingStats([])).toBeNull();
+    expect(parseRoutingStats({ ...BODY, strong_share: "0.5" })).toBeNull();
+    expect(parseRoutingStats({ ...BODY, p95_latency_ms: Number.NaN })).toBeNull();
+    expect(parseRoutingStats({ ...BODY, totals: { ...TOTALS, answers: undefined } })).toBeNull();
+    expect(parseRoutingStats({ ...BODY, by_day: "nope" })).toBeNull();
+    // malformed days are dropped, extra fields ignored
+    const parsed = parseRoutingStats({
+      ...BODY,
+      extra: 1,
+      by_day: [DAY, { date: 5 }, { ...DAY, total: "2" }],
+    });
+    expect(parsed?.by_day).toEqual([DAY]);
+    expect(parsed).not.toHaveProperty("extra");
+  });
+
+  it("rejects_a_malformed_body", async () => {
+    setAuth("tok-1", "owner");
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ hello: "world" })));
+    await expect(getRoutingStats()).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it("401_clears_token_and_notifies", async () => {
+    setAuth("expired", "owner");
+    const listener = vi.fn();
+    const unsubscribe = onUnauthorized(listener);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 401 })));
+    await expect(getRoutingStats()).rejects.toMatchObject({ status: 401 });
+    expect(getAuth()).toBeNull();
+    expect(listener).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it("errors_carry_status", async () => {
+    setAuth("tok-1", "owner");
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ detail: "x" }, { status: 422 })));
+    await expect(getRoutingStats(500)).rejects.toMatchObject({ status: 422 });
   });
 });

@@ -7,6 +7,7 @@ import type { Role } from "@/lib/auth";
 const NAV = [
   { href: "/", label: "Chat" },
   { href: "/library", label: "Library" },
+  { href: "/dashboard", label: "Dashboard" },
 ] as const;
 
 interface Props {
@@ -38,7 +39,7 @@ export default function AppHeader({ role, current, onSignOut }: Props) {
           ))}
         </nav>
       </div>
-      <div className="flex items-center gap-3 text-sm">
+      <div className="flex items-center gap-2 text-sm sm:gap-3">
         <span
           className={
             role === "owner"
@@ -46,7 +47,13 @@ export default function AppHeader({ role, current, onSignOut }: Props) {
               : "whitespace-nowrap rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200"
           }
         >
-          {role === "owner" ? "Owner" : "Demo mode"}
+          {role === "owner" ? (
+            "Owner"
+          ) : (
+            <>
+              Demo<span className="hidden sm:inline"> mode</span>
+            </>
+          )}
         </span>
         <button
           type="button"

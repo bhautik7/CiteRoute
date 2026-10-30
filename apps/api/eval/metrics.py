@@ -12,15 +12,16 @@ Both return 0.0 for an empty input; a query with no relevant ids is a miss.
 ``router_savings`` takes route-log-like records (``tier``, ``model``, ``tokens_in``,
 ``tokens_out``; ``app.models.RouteLog`` rows fit) and compares the estimated cost of the
 models that served them with a baseline that sends the same tokens to ``strong_model``.
-Costs come from ``app.cost.estimate``.
+Costs come from ``app.cost.estimate``; the baseline and the saving share
+``app.routing_stats`` with the dashboard (``GET /admin/routing-stats``).
 """
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from app.config import get_settings
 from app.cost import estimate
+from app.routing_stats import baseline_cost, baseline_model, saved_pct
 
 
 @dataclass(frozen=True)
@@ -77,13 +78,12 @@ def router_savings(
     baseline is 0); ``strong_share``: fraction of records routed to the ``strong`` tier.
     ``strong_model`` defaults to the strong tier's primary model (``GEMINI_STRONG_MODEL``).
     """
-    baseline_model = strong_model or get_settings().gemini_strong_model
+    model = strong_model or baseline_model()
     n = strong = 0
     actual = baseline = 0.0
     for log in logs:
         n += 1
         strong += log.tier == "strong"
         actual += estimate(log.model, log.tokens_in, log.tokens_out)
-        baseline += estimate(baseline_model, log.tokens_in, log.tokens_out)
-    saved = 100.0 * (baseline - actual) / baseline if baseline > 0 else 0.0
-    return {"cost_saved_pct": saved, "strong_share": strong / n if n else 0.0}
+        baseline += baseline_cost(log.tokens_in, log.tokens_out, model)
+    return {"cost_saved_pct": saved_pct(actual, baseline), "strong_share": strong / n if n else 0.0}

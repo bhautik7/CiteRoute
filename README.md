@@ -39,6 +39,15 @@ The **Library** page (`/library`) lists the workspace's documents and polls thei
 any is pending or processing. The owner can upload files, add URLs and delete documents; demo
 visitors see the library read-only (the API also answers 403 to their write requests).
 
+The **Dashboard** page (`/dashboard`) charts the model router for the last 7, 30 or 90 UTC
+days, from `GET /admin/routing-stats?days=N` (`N` 1..90; `app/routing_stats.py`): strong-tier
+share of routed answers, estimated cost saved vs sending every answer's tokens to the strong
+model (`GEMINI_STRONG_MODEL`, the same baseline as `make eval`), p95 answer latency, answers and
+tokens, plus per-day strong/weak bars and a cost vs all-strong baseline line (inline SVG/CSS, no
+chart library; each chart has a text summary and a data table). Stats are scoped to the
+caller's workspace: the owner sees the owner workspace, demo visitors see the demo workspace
+aggregated across visitors. Costs are list-price estimates; the free tiers cost nothing.
+
 ### Demo workspace
 
 `docs/demo-corpus/` holds a small self-written corpus about DocAIRAG's own design (RAG,

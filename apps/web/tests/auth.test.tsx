@@ -45,7 +45,7 @@ describe("route guard", () => {
     setAuth("tok", "demo");
     render(<ChatPage />);
     expect(await screen.findByLabelText(/ask a question/i)).toBeInTheDocument();
-    expect(screen.getByText(/demo mode/i)).toBeInTheDocument();
+    expect(screen.getByText("Demo")).toHaveTextContent(/demo mode/i);
     expect(replace).not.toHaveBeenCalled();
   });
 
