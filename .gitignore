@@ -1,0 +1,17 @@
+.superpowers/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+.venv/
+.next/
+dist/
+build/
+*.egg-info/
+coverage/
+.DS_Store

@@ -1,0 +1,11 @@
+FROM python:3.12-slim
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/app
+# Install runtime + dev extras declared in pyproject.toml (source is mounted at run time).
+COPY pyproject.toml /tmp/pyproject.toml
+RUN python - <<'PY' > /tmp/reqs.txt
+import tomllib
+p = tomllib.load(open("/tmp/pyproject.toml", "rb"))["project"]
+print("\n".join(p.get("dependencies", []) + p["optional-dependencies"]["dev"]))
+PY
+RUN pip install --no-cache-dir -r /tmp/reqs.txt
