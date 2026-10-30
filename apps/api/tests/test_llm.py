@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,7 @@ from app import cost
 from app.config import Settings
 from app.llm import (
     AllProvidersDown,
+    Attempt,
     GeminiProvider,
     GroqProvider,
     LLMClient,
@@ -194,6 +196,10 @@ def test_weak_chain_tries_targets_in_order() -> None:
     assert collect(stream) == ["lite"]
     assert groq.calls == [L8] and gemini.calls == [FLASH_LITE]
     assert stream.served_by == Target("gemini", FLASH_LITE)
+    assert stream.attempts == [
+        Attempt("groq", L8, "HTTP 400"),
+        Attempt("gemini", FLASH_LITE, "served"),
+    ]
 
 
 def test_unknown_tier_rejected() -> None:
@@ -232,6 +238,7 @@ def test_llm_retries_then_succeeds_on_same_target() -> None:
     assert collect(stream) == ["a", "b"]
     assert groq.calls == []
     assert stream.served_by == Target("gemini", FLASH)
+    assert [a.outcome for a in stream.attempts] == ["HTTP 429", "served"]
 
 
 def test_llm_non_retryable_error_falls_back_without_retry() -> None:
@@ -422,7 +429,8 @@ def _sse_response(name: str) -> httpx.Response:
 
 
 async def _provider_tokens(provider: Any, model: str) -> list[str]:
-    return [t async for t in provider.stream(model, MESSAGES)]
+    # providers also yield Finish markers; the client consumes those, callers never see them
+    return [t async for t in provider.stream(model, MESSAGES) if isinstance(t, str)]
 
 
 def test_gemini_sse_parsing_from_fixture() -> None:
@@ -541,3 +549,128 @@ def test_cost_token_helpers() -> None:
     assert cost.count_message_tokens(MESSAGES) >= sum(
         cost.count_tokens(m["content"]) for m in MESSAGES
     )
+
+
+# -- review fixes -------------------------------------------------------------------
+
+
+def test_caller_errors_do_not_open_breaker() -> None:
+    settings = _settings(llm_max_retries=0, llm_breaker_failure_threshold=2)
+    bad = Fail(ProviderError("HTTP 400", status=400))
+    gemini = FakeProvider("gemini", script={FLASH: [bad, bad]})
+    client = _client(gemini, FakeProvider("groq"), settings=settings)
+    for _ in range(3):
+        collect(client.stream("strong", MESSAGES))
+    assert gemini.calls == [FLASH, FLASH, FLASH]  # two 400s: still closed
+
+
+def test_provider_errors_open_breaker() -> None:
+    settings = _settings(llm_max_retries=0, llm_breaker_failure_threshold=2)
+    down = Fail(ProviderError("HTTP 503", status=503))
+    gemini = FakeProvider("gemini", script={FLASH: [down, down]})
+    client = _client(gemini, FakeProvider("groq"), settings=settings)
+    for _ in range(3):
+        collect(client.stream("strong", MESSAGES))
+    assert gemini.calls == [FLASH, FLASH]  # two 503s: open
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        ProviderError("gemini blocked the prompt (SAFETY)", retryable=False),
+        ProviderError("gemini sent a malformed stream event", retryable=False),
+        ProviderError("HTTP 404", status=404),
+        ProviderError("HTTP 422", status=422),
+    ],
+)
+def test_caller_error_kinds_are_not_health_failures(err: ProviderError) -> None:
+    assert not err.health
+    assert ProviderError("HTTP 429", status=429).health
+    assert ProviderError("HTTP 401", status=401).health
+    assert ProviderError("timed out").health
+
+
+def test_total_deadline_stops_the_chain() -> None:
+    clock = Clock()
+
+    class Slow(FakeProvider):
+        def stream(self, model: str, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+            clock.now += 50  # each attempt takes 50 s on the injected clock
+            return super().stream(model, messages)
+
+    gemini = Slow("gemini", default=Fail(ProviderError("HTTP 503", status=503)))
+    groq = FakeProvider("groq")
+    settings = _settings(llm_total_timeout_seconds=45.0)
+    with pytest.raises(AllProvidersDown) as info:
+        collect(_client(gemini, groq, settings=settings, clock=clock).stream("strong", MESSAGES))
+    assert gemini.calls == [FLASH]  # neither the retry nor later targets were tried
+    assert groq.calls == []
+    assert info.value.attempts[-1] == Attempt("gemini", FLASH, "deadline exceeded")
+
+
+def test_total_deadline_default() -> None:
+    assert Settings().llm_total_timeout_seconds == 45.0
+
+
+@pytest.mark.parametrize(
+    "cls,fixture,model,text,reason,truncated",
+    [
+        (GeminiProvider, "gemini_stream.sse", FLASH, "Refunds are allowed within 30 days [1].",
+         "STOP", False),
+        (GeminiProvider, "gemini_truncated.sse", FLASH, "Refunds are allowed within",
+         "MAX_TOKENS", True),
+        (GroqProvider, "groq_stream.sse", L8, "Refunds are allowed within 30 days [1].",
+         "stop", False),
+        (GroqProvider, "groq_truncated.sse", L8, "Refunds are allowed within", "length", True),
+    ],
+)  # fmt: skip
+def test_finish_reason_recorded(
+    cls: Any, fixture: str, model: str, text: str, reason: str, truncated: bool
+) -> None:
+    transport = httpx.MockTransport(lambda request: _sse_response(fixture))
+    provider = cls(api_key="k", client=httpx.AsyncClient(transport=transport))
+    client = LLMClient(
+        {provider.name: provider},
+        settings=_settings(),
+        chains={"weak": [Target(provider.name, model)]},
+    )
+    stream = client.stream("weak", MESSAGES)
+    tokens = collect(stream)
+    assert all(isinstance(t, str) for t in tokens)
+    assert "".join(tokens) == text
+    assert stream.finish_reason == reason
+    assert stream.truncated is truncated
+
+
+def test_truncated_false_without_finish_reason() -> None:
+    stream = _client(FakeProvider("gemini"), FakeProvider("groq")).stream("weak", MESSAGES)
+    assert collect(stream) == ["ok"]
+    assert stream.finish_reason is None and stream.truncated is False
+
+
+def test_max_output_tokens_in_request_bodies() -> None:
+    bodies: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        name = "gemini" if "GenerateContent" in request.url.path else "groq"
+        bodies[name] = json.loads(request.content)
+        return _sse_response(f"{name}_stream.sse")
+
+    def http() -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    gemini = GeminiProvider(api_key="k", client=http(), max_output_tokens=256)
+    groq = GroqProvider(api_key="k", client=http(), max_output_tokens=256)
+    asyncio.run(_provider_tokens(gemini, FLASH))
+    asyncio.run(_provider_tokens(groq, L8))
+    assert bodies["gemini"]["generationConfig"] == {"maxOutputTokens": 256}
+    assert bodies["groq"]["max_tokens"] == 256
+    assert Settings().llm_max_output_tokens == 1024
+
+
+def test_cost_unknown_model_warns_once(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="app.cost"):
+        cost.estimate("mystery-model-x1", 10, 10)
+        cost.estimate("mystery-model-x1", 20, 20)
+        cost.estimate(FLASH, 10, 10)
+    assert [r.getMessage().count("mystery-model-x1") for r in caplog.records] == [1]

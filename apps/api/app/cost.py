@@ -10,7 +10,11 @@ negative token counts or a negative default are treated as zero, so an estimate 
 negative.
 """
 
+import logging
+
 from app.ingest.chunker import count_tokens as _count_tokens
+
+log = logging.getLogger(__name__)
 
 # model id -> (USD per 1M input tokens, USD per 1M output tokens)
 PRICES: dict[str, tuple[float, float]] = {
@@ -25,6 +29,9 @@ PRICES: dict[str, tuple[float, float]] = {
 # Per-message framing overhead (role markers etc.) used by count_message_tokens.
 MESSAGE_OVERHEAD_TOKENS = 4
 
+# unknown model ids already warned about (warn once per id per process)
+_warned_unknown: set[str] = set()
+
 
 def _normalise(model: str) -> str:
     name = model.strip().lower().removeprefix("models/")
@@ -37,7 +44,14 @@ def estimate(
 ) -> float:
     """Estimated USD cost of one call. Never negative."""
     fallback = max(0.0, default_per_million)
-    price_in, price_out = PRICES.get(_normalise(model), (fallback, fallback))
+    name = _normalise(model)
+    prices = PRICES.get(name)
+    if prices is None:
+        if name not in _warned_unknown:
+            _warned_unknown.add(name)
+            log.warning("no price for model %r; estimating %.4f USD per 1M tokens", name, fallback)
+        prices = (fallback, fallback)
+    price_in, price_out = prices
     total = max(0, tokens_in) * price_in + max(0, tokens_out) * price_out
     return max(0.0, total / 1_000_000)
 

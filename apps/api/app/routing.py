@@ -198,6 +198,10 @@ class RouteLLMScorer:
     The controller is built on first use; if the package is missing or the router fails
     to load, ``RouterUnavailable`` is raised on every call (until restart) so the router
     falls back to the heuristic without retrying a slow load per request.
+
+    Blocking: ``score`` is synchronous and may load model weights and do network I/O (the
+    MF router embeds the prompt via a remote embedding API). Never call it on the event
+    loop; async callers go through ``Router.route`` in a threadpool.
     """
 
     name = "routellm"
@@ -267,6 +271,13 @@ class Router:
         self._heuristic = HeuristicScorer()
 
     def route(self, query: str, hits: list[Hit]) -> Route:
+        """Score ``query`` and pick a tier. Never raises for scorer failures.
+
+        Synchronous. With the default heuristic it is pure CPU and fast, but with the
+        ``routellm`` backend it may block on model loading and network I/O, so async
+        callers must run it in a threadpool (e.g. ``await run_in_threadpool(router.route,
+        query, hits)``) rather than on the event loop.
+        """
         if self._scorer is None:
             return self._by_heuristic(query, hits, self._threshold, "")
         name = self._scorer.name

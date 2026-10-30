@@ -75,6 +75,8 @@ class Settings(BaseSettings):
     llm_connect_timeout_seconds: float = 5.0
     llm_first_token_timeout_seconds: float = 20.0  # includes connect + time-to-first-token
     llm_stream_idle_timeout_seconds: float = 30.0  # max gap between tokens once streaming
+    llm_total_timeout_seconds: float = 45.0  # whole chain, until the first token
+    llm_max_output_tokens: int = 1024
     llm_max_retries: int = 1  # per target, on 429/5xx/timeouts (then fall back)
     llm_backoff_base_seconds: float = 0.5
     llm_max_retry_after_seconds: float = 5.0

@@ -29,16 +29,23 @@ move straight to the next target. When every target fails, ``AllProvidersDown`` 
 Once the first token has been yielded the target is committed: a later failure (error
 event, transport error, gap longer than ``LLM_STREAM_IDLE_TIMEOUT_SECONDS``) raises
 ``LLMStreamError`` instead of retrying or falling back, so the caller never sees
-duplicated text.
+duplicated text. ``LLM_TOTAL_TIMEOUT_SECONDS`` bounds the whole chain up to the first
+token: once it passes no further attempt starts and ``AllProvidersDown`` is raised (its
+attempts end with "deadline exceeded"). Output is capped at ``LLM_MAX_OUTPUT_TOKENS``.
 
 Circuit breaker (per provider, shared across calls): after
-``LLM_BREAKER_FAILURE_THRESHOLD`` consecutive failed targets the provider is skipped for
+``LLM_BREAKER_FAILURE_THRESHOLD`` consecutive provider-health failures (429, 5xx,
+timeouts, transport errors; caller-caused 400/404/413/422, blocked prompts and malformed
+events still fall back but do not count) the provider is skipped for
 ``LLM_BREAKER_COOLDOWN_SECONDS``; a 401/403 opens it at once for
 ``LLM_BREAKER_AUTH_COOLDOWN_SECONDS``. After the cool-down one failure re-opens it, one
 success closes it.
 
-Which target served the call, and every attempt made, are on the returned stream
-(``served_by``, ``attempts``) -- per call, not shared state.
+Which target served the call, every attempt made (the winner as "served"), and the
+model's finish reason (``finish_reason``; ``truncated`` for MAX_TOKENS/length, SAFETY,
+RECITATION and other abnormal endings) are on the returned stream -- per call, not shared
+state. Providers report the finish reason by yielding a ``Finish`` marker, which the
+client consumes; callers only ever receive text.
 
 Chaos: ``CHAOS_LLM_FAIL_RATE`` (0..1) fails that fraction of attempts with a synthetic
 retryable 503 before the provider is called (fault-injection tests).
@@ -70,6 +77,7 @@ AUTH_STATUS = {401, 403}
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 ERROR_DETAIL_CHARS = 200
+NORMAL_FINISH = {"stop"}  # Gemini STOP, OpenAI/Groq stop (compared lower-cased)
 
 
 # -- errors / records -----------------------------------------------------------------
@@ -85,6 +93,7 @@ class ProviderError(RuntimeError):
         status: int | None = None,
         retry_after: float | None = None,
         retryable: bool | None = None,
+        health: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -93,6 +102,24 @@ class ProviderError(RuntimeError):
         self.retryable = (
             retryable if retryable is not None else status is None or status in RETRYABLE_STATUS
         )
+        # Does this say the provider is unhealthy (counts toward its circuit breaker)?
+        # 429/5xx/timeouts/transport/401/403 do; caller-caused errors (400, 404, 413, 422,
+        # blocked prompt, malformed event) do not.
+        if health is None:
+            health = (
+                status in RETRYABLE_STATUS or status in AUTH_STATUS
+                if status is not None
+                else self.retryable
+            )
+        self.health = health
+
+
+class DeadlineExceeded(ProviderError):
+    """LLM_TOTAL_TIMEOUT_SECONDS passed before any target produced a first token."""
+
+    def __init__(self, last: ProviderError | None) -> None:
+        super().__init__("deadline exceeded", retryable=False, health=False)
+        self.last = last
 
 
 class LLMStreamError(RuntimeError):
@@ -125,13 +152,20 @@ class AllProvidersDown(RuntimeError):
 # -- providers ------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Finish:
+    """Marker a provider yields with the model's finish reason; never shown to callers."""
+
+    reason: str
+
+
 class Provider(Protocol):
     name: str
 
     @property
     def available(self) -> bool: ...
 
-    def stream(self, model: str, messages: list[Message]) -> AsyncIterator[str]: ...
+    def stream(self, model: str, messages: list[Message]) -> AsyncIterator[str | Finish]: ...
 
 
 async def iter_sse_data(lines: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -176,8 +210,8 @@ def _event_error(provider: str, obj: dict[str, Any]) -> ProviderError | None:
     return ProviderError(f"{provider} stream error event (code {code})", status=status)
 
 
-def parse_gemini_event(data: str) -> str:
-    """Text delta from one Gemini ``GenerateContentResponse`` SSE payload."""
+def parse_gemini_event(data: str) -> tuple[str, str | None]:
+    """(text delta, finishReason or None) from one Gemini ``GenerateContentResponse``."""
     obj = _load_event("gemini", data)
     if (err := _event_error("gemini", obj)) is not None:
         raise err
@@ -185,26 +219,35 @@ def parse_gemini_event(data: str) -> str:
     if block:
         raise ProviderError(f"gemini blocked the prompt ({block})", retryable=False)
     try:
-        parts = obj["candidates"][0]["content"]["parts"]
-    except (KeyError, IndexError, TypeError):
-        return ""  # e.g. a final usage-only chunk
-    return "".join(
+        candidate = obj["candidates"][0]
+        reason = candidate.get("finishReason")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return "", None  # e.g. a final usage-only chunk
+    finish = str(reason) if reason else None
+    try:
+        parts = candidate["content"]["parts"]
+    except (KeyError, TypeError):
+        return "", finish
+    text = "".join(
         str(p.get("text", "")) for p in parts if isinstance(p, dict) and not p.get("thought")
     )
+    return text, finish
 
 
-def parse_openai_event(data: str) -> str | None:
-    """Text delta from one OpenAI-style chunk; ``None`` on the ``[DONE]`` sentinel."""
+def parse_openai_event(data: str) -> tuple[str, str | None] | None:
+    """(text delta, finish_reason or None) from one OpenAI-style chunk; None on [DONE]."""
     if data.strip() == "[DONE]":
         return None
     obj = _load_event("groq", data)
     if (err := _event_error("groq", obj)) is not None:
         raise err
     try:
-        content = obj["choices"][0]["delta"].get("content")
+        choice = obj["choices"][0]
+        reason = choice.get("finish_reason")
+        content = (choice.get("delta") or {}).get("content")
     except (KeyError, IndexError, TypeError, AttributeError):
-        return ""
-    return str(content) if content else ""
+        return "", None
+    return (str(content) if content else ""), (str(reason) if reason else None)
 
 
 class _HTTPProvider:
@@ -219,8 +262,10 @@ class _HTTPProvider:
         connect_timeout: float = 5.0,
         read_timeout: float = 30.0,
         client: httpx.AsyncClient | None = None,
+        max_output_tokens: int | None = 1024,
     ) -> None:
         self._api_key = api_key
+        self._max_output_tokens = max_output_tokens
         self._base_url = (base_url or self.default_base_url).rstrip("/")
         self._timeout = httpx.Timeout(read_timeout, connect=connect_timeout)
         self._client = client
@@ -273,19 +318,22 @@ class GeminiProvider(_HTTPProvider):
     name = "gemini"
     default_base_url = GEMINI_BASE_URL
 
-    async def stream(self, model: str, messages: list[Message]) -> AsyncIterator[str]:
+    async def stream(self, model: str, messages: list[Message]) -> AsyncIterator[str | Finish]:
         model = model.removeprefix("models/")
         url = f"{self._base_url}/models/{model}:streamGenerateContent"
         headers = {"x-goog-api-key": self._api_key}
-        events = self._sse(url, gemini_body(messages), headers, params={"alt": "sse"})
+        body = gemini_body(messages, self._max_output_tokens)
+        events = self._sse(url, body, headers, params={"alt": "sse"})
         async with contextlib.aclosing(events):
             async for data in events:
-                text = parse_gemini_event(data)
+                text, finish = parse_gemini_event(data)
                 if text:
                     yield text
+                if finish:
+                    yield Finish(finish)
 
 
-def gemini_body(messages: list[Message]) -> dict[str, Any]:
+def gemini_body(messages: list[Message], max_output_tokens: int | None = None) -> dict[str, Any]:
     """OpenAI-style messages -> Gemini ``contents`` (+ ``systemInstruction``)."""
     system = [m["content"] for m in messages if m.get("role") == "system"]
     contents = [
@@ -299,6 +347,8 @@ def gemini_body(messages: list[Message]) -> dict[str, Any]:
     body: dict[str, Any] = {"contents": contents}
     if system:
         body["systemInstruction"] = {"parts": [{"text": "\n\n".join(system)}]}
+    if max_output_tokens is not None:
+        body["generationConfig"] = {"maxOutputTokens": max_output_tokens}
     return body
 
 
@@ -306,18 +356,23 @@ class GroqProvider(_HTTPProvider):
     name = "groq"
     default_base_url = GROQ_BASE_URL
 
-    async def stream(self, model: str, messages: list[Message]) -> AsyncIterator[str]:
+    async def stream(self, model: str, messages: list[Message]) -> AsyncIterator[str | Finish]:
         url = f"{self._base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {self._api_key}"}
-        body = {"model": model, "messages": messages, "stream": True}
+        body: dict[str, Any] = {"model": model, "messages": messages, "stream": True}
+        if self._max_output_tokens is not None:
+            body["max_tokens"] = self._max_output_tokens
         events = self._sse(url, body, headers)
         async with contextlib.aclosing(events):
             async for data in events:
-                text = parse_openai_event(data)
-                if text is None:
+                parsed = parse_openai_event(data)
+                if parsed is None:
                     return
+                text, finish = parsed
                 if text:
                     yield text
+                if finish:
+                    yield Finish(finish)
 
 
 # -- circuit breaker ------------------------------------------------------------------
@@ -376,8 +431,14 @@ class LLMStream(AsyncIterator[str]):
     def __init__(self, tier: str, run: Callable[["LLMStream"], AsyncGenerator[str, None]]) -> None:
         self.tier = tier
         self.served_by: Target | None = None
-        self.attempts: list[Attempt] = []
+        self.attempts: list[Attempt] = []  # every attempt in order, incl. "served"
+        self.finish_reason: str | None = None  # as reported by the serving provider
         self._gen = run(self)
+
+    @property
+    def truncated(self) -> bool:
+        """True when the model stopped abnormally (length/MAX_TOKENS, SAFETY, RECITATION...)."""
+        return self.finish_reason is not None and self.finish_reason.lower() not in NORMAL_FINISH
 
     def __aiter__(self) -> "LLMStream":
         return self
@@ -389,7 +450,7 @@ class LLMStream(AsyncIterator[str]):
         await self._gen.aclose()
 
 
-async def _aclose(it: AsyncIterator[str]) -> None:
+async def _aclose(it: AsyncIterator[str | Finish]) -> None:
     close = getattr(it, "aclose", None)
     if close is None:
         return
@@ -415,6 +476,8 @@ class LLMClient:
         self._chains = {k: list(v) for k, v in (chains or build_chains(s)).items()}
         self._first_token_timeout = s.llm_first_token_timeout_seconds
         self._idle_timeout = s.llm_stream_idle_timeout_seconds
+        self._total_timeout = s.llm_total_timeout_seconds
+        self._clock = clock
         self._max_retries = max(0, s.llm_max_retries)
         self._backoff = max(0.0, s.llm_backoff_base_seconds)
         self._max_retry_after = max(0.0, s.llm_max_retry_after_seconds)
@@ -440,6 +503,7 @@ class LLMClient:
     async def _run(
         self, out: LLMStream, chain: list[Target], messages: list[Message]
     ) -> AsyncGenerator[str, None]:
+        deadline = self._clock() + self._total_timeout
         for target in chain:
             provider = self._providers.get(target.provider)
             if provider is None or not provider.available:
@@ -449,23 +513,27 @@ class LLMClient:
             if not breaker.allow():
                 out.attempts.append(Attempt(target.provider, target.model, "circuit open"))
                 continue
-            opened = await self._open(target, provider, messages, out)
+            opened = await self._open(target, provider, messages, out, deadline)
             if isinstance(opened, ProviderError):
-                breaker.record_failure(opened.status)
+                failure = opened.last if isinstance(opened, DeadlineExceeded) else opened
+                if failure is not None and failure.health:
+                    breaker.record_failure(failure.status)
+                if isinstance(opened, DeadlineExceeded):
+                    break
                 continue
             it, first = opened
             out.served_by = target
+            out.attempts.append(Attempt(target.provider, target.model, "served"))
             log.info("llm %s served by %s/%s", out.tier, target.provider, target.model)
             try:
                 yield first
                 while True:
                     try:
-                        token = await asyncio.wait_for(it.__anext__(), self._idle_timeout)
-                    except StopAsyncIteration:
-                        break
+                        token = await self._next_text(it, self._idle_timeout, out)
                     except Exception as exc:
                         err = _as_provider_error(exc, "stream stalled")
-                        breaker.record_failure(err.status)
+                        if err.health:
+                            breaker.record_failure(err.status)
                         out.attempts.append(
                             Attempt(target.provider, target.model, f"interrupted: {err}")
                         )
@@ -475,6 +543,8 @@ class LLMClient:
                         raise LLMStreamError(
                             f"{target.provider}/{target.model} stream interrupted: {err}"
                         ) from None
+                    if token is None:
+                        break
                     yield token
             finally:
                 await _aclose(it)
@@ -482,24 +552,59 @@ class LLMClient:
             return
         raise AllProvidersDown(out.tier, out.attempts)
 
+    @staticmethod
+    async def _next_text(
+        it: AsyncIterator[str | Finish], timeout: float, out: LLMStream
+    ) -> str | None:
+        """Next text delta (None at the end), recording finish markers on ``out``."""
+
+        async def pull() -> str | None:
+            while True:
+                try:
+                    item = await it.__anext__()
+                except StopAsyncIteration:
+                    return None
+                if isinstance(item, Finish):
+                    out.finish_reason = item.reason
+                    continue
+                return item
+
+        return await asyncio.wait_for(pull(), timeout)
+
     async def _open(
-        self, target: Target, provider: Provider, messages: list[Message], out: LLMStream
-    ) -> tuple[AsyncIterator[str], str] | ProviderError:
-        """Start the call and wait for its first token, with retries; else the last error."""
-        err = ProviderError("not attempted")
+        self,
+        target: Target,
+        provider: Provider,
+        messages: list[Message],
+        out: LLMStream,
+        deadline: float,
+    ) -> tuple[AsyncIterator[str | Finish], str] | ProviderError:
+        """Start the call and wait for its first token, with retries; else the last error.
+
+        Returns ``DeadlineExceeded`` (and records a "deadline exceeded" attempt) when the
+        chain-wide deadline passes, so the caller stops trying further targets.
+        """
+        err: ProviderError | None = None
         for attempt in range(self._max_retries + 1):
-            it: AsyncIterator[str] | None = None
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                out.attempts.append(Attempt(target.provider, target.model, "deadline exceeded"))
+                log.warning("llm %s: total deadline exceeded before a first token", out.tier)
+                return DeadlineExceeded(err)
+            it: AsyncIterator[str | Finish] | None = None
+            first: str | None = None
             try:
                 if self._chaos_rate > 0 and self._rng() < self._chaos_rate:
                     raise ProviderError("chaos: injected failure", status=503)
                 it = provider.stream(target.model, messages)
-                first = await asyncio.wait_for(it.__anext__(), self._first_token_timeout)
-            except StopAsyncIteration:
-                err = ProviderError("empty response", retryable=False)
+                first = await self._next_text(it, min(self._first_token_timeout, remaining), out)
             except Exception as exc:
                 err = _as_provider_error(exc, "timeout")
             else:
-                return it, first
+                if first is not None:
+                    return it, first
+                err = ProviderError("empty response", retryable=False)
+            out.finish_reason = None  # only the serving target's reason counts
             if it is not None:
                 await _aclose(it)
             out.attempts.append(Attempt(target.provider, target.model, str(err)))
@@ -509,6 +614,7 @@ class LLMClient:
             if not err.retryable or attempt >= self._max_retries:
                 break
             await self._sleep(self._delay(attempt, err.retry_after))
+        assert err is not None
         return err
 
     def _delay(self, attempt: int, retry_after: float | None) -> float:
@@ -538,9 +644,14 @@ def get_llm_client() -> LLMClient:
                 base_url=s.gemini_base_url,
                 connect_timeout=connect,
                 read_timeout=read,
+                max_output_tokens=s.llm_max_output_tokens,
             ),
             "groq": GroqProvider(
-                s.groq_api_key, base_url=s.groq_base_url, connect_timeout=connect, read_timeout=read
+                s.groq_api_key,
+                base_url=s.groq_base_url,
+                connect_timeout=connect,
+                read_timeout=read,
+                max_output_tokens=s.llm_max_output_tokens,
             ),
         },
         settings=s,
