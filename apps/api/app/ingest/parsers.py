@@ -34,7 +34,11 @@ _BLANK_LINES = re.compile(r"\n\s*\n+")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
+_SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
 def _clean(text: str) -> str:
+    text = _SURROGATES.sub("\ufffd", text)
     text = _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
     lines = [line.rstrip() for line in text.split("\n")]
     return _BLANK_LINES.sub("\n\n", "\n".join(lines)).strip()
@@ -207,14 +211,24 @@ _PARSERS: dict[str, Callable[[bytes, str], ParsedDoc]] = {
 }
 
 
-def parse(data: bytes, filename: str) -> ParsedDoc:
+def parse(data: bytes, filename: str, fallback_title: str | None = None) -> ParsedDoc:
+    """Parse by ``filename``'s extension; ``fallback_title`` replaces the filename stem
+    when the document has no title of its own (e.g. a storage key named by hash)."""
     ext = PurePosixPath(filename).suffix.lower()
     parser = _PARSERS.get(ext)
     if parser is None:
         raise ParseError(f"Unsupported file type {ext or '(none)'!r}")
-    doc = parser(data, filename)
+    try:
+        doc = parser(data, filename)
+    except ParseError:
+        raise
+    except Exception as exc:  # library bugs on hostile input are permanent, not transient
+        raise ParseError(f"Could not parse {ext} file: {type(exc).__name__}") from exc
     doc.sections = [s for s in doc.sections if s.text.strip()]
     if not doc.sections:
         raise ParseError("Document contains no extractable text")
-    doc.title = " ".join(doc.title.split())[:512] or _stem(filename)
+    stem = _stem(filename)
+    if fallback_title and doc.title == stem:
+        doc.title = fallback_title
+    doc.title = " ".join(doc.title.split())[:512] or fallback_title or stem
     return doc

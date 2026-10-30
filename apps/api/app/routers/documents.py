@@ -98,11 +98,17 @@ def _create_document(
         Document.workspace == principal.workspace, Document.content_hash == digest
     )
     existing = session.scalars(lookup).first()
-    if existing is not None:
+    if existing is not None and existing.status != "failed":
         return existing, False
 
     key = f"{principal.workspace}/{digest}{ext}"
     store.put(key, data)
+    if existing is not None:  # earlier attempt failed: retry it under the same id
+        existing.status, existing.error = "pending", None
+        existing.storage_key = key
+        session.commit()
+        _enqueue(session, existing)
+        return existing, True
     doc = Document(
         workspace=principal.workspace,
         title=title[:512],
@@ -122,15 +128,40 @@ def _create_document(
             raise
         return winner, False
 
+    _enqueue(session, doc)
+    return doc, True
+
+
+def _enqueue(session: Session, doc: Document) -> None:
     try:
         tasks.ingest_document.delay(str(doc.id))
-    except Exception as exc:
+    except Exception:
         logger.exception("could not enqueue ingestion for %s", doc.id)
         doc.status = "failed"
-        doc.error = f"Could not queue ingestion: {exc}"
+        doc.error = "Could not queue ingestion"
         session.commit()
-    session.refresh(doc)
-    return doc, True
+    # pick up status written by an eager/fast worker, unless it was deleted meanwhile
+    if session.scalar(select(Document.id).where(Document.id == doc.id)) is not None:
+        session.refresh(doc)
+
+
+def _remove_document(session: Session, store: storage.ObjectStore, doc: Document) -> None:
+    """Delete chunks, the row, and the stored object unless another row shares it."""
+    tasks.delete_chunks(doc)
+    key, doc_id = doc.storage_key, doc.id
+    session.delete(doc)
+    session.commit()
+    if not key:
+        return
+    shared = session.scalar(
+        select(Document.id).where(Document.storage_key == key, Document.id != doc_id).limit(1)
+    )
+    if shared is not None:
+        return
+    try:
+        store.delete(key)
+    except Exception:
+        logger.exception("could not delete stored object %s", key)
 
 
 _UPLOAD_OPENAPI: dict[str, Any] = {
@@ -229,6 +260,15 @@ def ingest_url(
     ext = _MEDIA_TYPE_EXT.get(media_type)
     if ext is None:  # fetcher contract violated; never store unknown types
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Unsupported content type {media_type}")
+    previous = session.scalars(
+        select(Document).where(
+            Document.workspace == principal.workspace,
+            Document.source_type == "url",
+            Document.source_uri == url,
+        )
+    ).first()
+    if previous is not None and previous.content_hash != hashlib.sha256(data).hexdigest():
+        _remove_document(session, store, previous)  # page changed: replace the old version
     doc, created = _create_document(
         session,
         store,
@@ -280,13 +320,4 @@ def delete_document(
     session: Annotated[Session, Depends(get_db)],
     store: Annotated[storage.ObjectStore, Depends(get_store)],
 ) -> None:
-    doc = _get_owned(session, principal, document_id)
-    tasks.delete_chunks(doc)
-    key = doc.storage_key
-    session.delete(doc)
-    session.commit()
-    if key:
-        try:
-            store.delete(key)
-        except Exception:
-            logger.exception("could not delete stored object %s", key)
+    _remove_document(session, store, _get_owned(session, principal, document_id))

@@ -17,6 +17,7 @@ fast, never trusted as the limit).
 
 import ipaddress
 import socket
+import time
 from collections.abc import Callable
 
 import httpx
@@ -81,8 +82,8 @@ def is_public_ip(address: str) -> bool:
     return True
 
 
-def _validate(url: httpx.URL, resolver: Resolver) -> str:
-    """Validate scheme/host and return the single IP we will connect to."""
+def _validate(url: httpx.URL, resolver: Resolver) -> list[str]:
+    """Validate scheme/host and return the validated IPs to try, in order."""
     if url.scheme not in ("http", "https"):
         raise UnsafeURL(f"Only http(s) URLs are allowed, got {url.scheme or 'none'!r}")
     if url.userinfo:
@@ -104,7 +105,7 @@ def _validate(url: httpx.URL, resolver: Resolver) -> str:
     for address in addresses:
         if not is_public_ip(address):
             raise UnsafeURL(f"Host {host!r} resolves to a non-public address ({address})")
-    return addresses[0]
+    return addresses
 
 
 def _parse(url: str) -> httpx.URL:
@@ -125,27 +126,20 @@ def fetch_url(
     transport: httpx.BaseTransport | None = None,
     max_redirects: int = 5,
     timeout: float = 15.0,
+    download_timeout: float = 60.0,
 ) -> tuple[bytes, str]:
-    """Fetch ``url`` safely; returns ``(body, media_type)`` e.g. ``"text/html"``."""
+    """Fetch ``url`` safely; returns ``(body, media_type)`` e.g. ``"text/html"``.
+
+    ``download_timeout`` is an overall deadline (all hops + body) in seconds.
+    """
+    deadline = time.monotonic() + download_timeout
     resolve = resolver or system_resolver
     current = _parse(url)
     with httpx.Client(
         transport=transport, timeout=timeout, follow_redirects=False, trust_env=False
     ) as client:
         for _hop in range(max_redirects + 1):
-            ip = _validate(current, resolve)
-            pinned = current.copy_with(host=ip)
-            host_header = current.netloc.decode("ascii")
-            request = client.build_request(
-                "GET",
-                pinned,
-                headers={"Host": host_header, "User-Agent": _USER_AGENT, "Accept": "*/*"},
-                extensions={"sni_hostname": current.host},
-            )
-            try:
-                response = client.send(request, stream=True)
-            except httpx.HTTPError as exc:
-                raise FetchError(f"Could not fetch {current}: {exc}") from exc
+            response = _send_pinned(client, current, _validate(current, resolve))
             try:
                 if response.status_code in _REDIRECT_CODES:
                     location = response.headers.get("location")
@@ -153,13 +147,38 @@ def fetch_url(
                         raise UnsafeURL("Redirect without Location header")
                     current = _parse(str(current.join(location)))
                     continue
-                return _read_body(response, current, max_bytes)
+                return _read_body(response, current, max_bytes, deadline)
             finally:
                 response.close()
     raise UnsafeURL(f"Too many redirects (more than {max_redirects})")
 
 
-def _read_body(response: httpx.Response, url: httpx.URL, max_bytes: int) -> tuple[bytes, str]:
+def _send_pinned(client: httpx.Client, url: httpx.URL, ips: list[str]) -> httpx.Response:
+    """Connect to each validated IP in turn (Host header and SNI keep the name)."""
+    last: httpx.HTTPError | None = None
+    for ip in ips:
+        request = client.build_request(
+            "GET",
+            url.copy_with(host=ip),
+            headers={
+                "Host": url.netloc.decode("ascii"),
+                "User-Agent": _USER_AGENT,
+                "Accept": "*/*",
+            },
+            extensions={"sni_hostname": url.host},
+        )
+        try:
+            return client.send(request, stream=True)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            last = exc  # try the next validated address
+        except httpx.HTTPError as exc:
+            raise FetchError(f"Could not fetch {url}: {exc}") from exc
+    raise FetchError(f"Could not connect to {url}: {last}")
+
+
+def _read_body(
+    response: httpx.Response, url: httpx.URL, max_bytes: int, deadline: float
+) -> tuple[bytes, str]:
     if response.status_code >= 400:
         message = f"{url} returned HTTP {response.status_code}"
         if response.status_code >= 500 or response.status_code == 429:
@@ -175,6 +194,8 @@ def _read_body(response: httpx.Response, url: httpx.URL, max_bytes: int) -> tupl
     try:
         for part in response.iter_bytes():
             body.extend(part)
+            if time.monotonic() > deadline:
+                raise FetchError(f"Download of {url} exceeded the deadline")
             if len(body) > max_bytes:
                 raise UnsafeURL(f"Response too large (> {max_bytes} bytes)")
     except httpx.HTTPError as exc:

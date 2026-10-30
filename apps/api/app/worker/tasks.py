@@ -17,6 +17,8 @@ import uuid
 from collections.abc import Callable
 
 from celery import Task
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app import db, storage
 from app.ingest.chunker import Chunk, chunk
@@ -57,6 +59,11 @@ def _mark_failed(document_id: uuid.UUID, reason: str) -> None:
             session.commit()
 
 
+def _still_exists(session: Session, document_id: uuid.UUID) -> bool:
+    session.commit()  # end the current transaction so we see concurrent deletes
+    return session.scalar(select(Document.id).where(Document.id == document_id)) is not None
+
+
 def run_ingestion(document_id: str, *, index: IndexChunks | None = None) -> None:
     """Ingest one document.
 
@@ -92,14 +99,23 @@ def run_ingestion(document_id: str, *, index: IndexChunks | None = None) -> None
             return
 
         try:
-            parsed = parse(data, doc.storage_key)
+            parsed = parse(data, doc.storage_key, fallback_title=doc.title)
         except ParseError as exc:
             doc.status, doc.error = "failed", f"Could not parse document: {exc}"
             session.commit()
             return
 
         chunks = chunk(parsed)
+        if not _still_exists(session, doc_uuid):
+            logger.info("document %s deleted before indexing; skipping", document_id)
+            return
         (index or index_chunks)(doc, chunks)
+        if not _still_exists(session, doc_uuid):
+            # DELETE raced with indexing: its delete_chunks may have run before our
+            # upsert, so remove what we just indexed.
+            logger.info("document %s deleted during indexing; removing its chunks", document_id)
+            delete_chunks(doc)
+            return
 
         doc.title = parsed.title
         doc.status = "ready"
@@ -118,8 +134,7 @@ def ingest_document(self: "Task[[str], None]", document_id: str) -> None:
             logger.exception("ingestion of %s failed permanently", document_id)
             try:
                 _mark_failed(
-                    uuid.UUID(document_id),
-                    f"Ingestion failed after {retries + 1} attempts: {exc}",
+                    uuid.UUID(document_id), f"Ingestion failed after {retries + 1} attempts"
                 )
             except Exception:
                 logger.exception("could not mark %s as failed", document_id)

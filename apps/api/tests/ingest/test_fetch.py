@@ -3,7 +3,7 @@ from collections.abc import Callable, Iterator
 import httpx
 import pytest
 
-from app.ingest.fetch import UnsafeURL, fetch_url
+from app.ingest.fetch import FetchError, UnsafeURL, fetch_url
 
 DNS = {
     "public.example": ["93.184.216.34"],
@@ -15,6 +15,7 @@ DNS = {
     "v6local.example": ["::1"],
     "mapped.example": ["::ffff:127.0.0.1"],
     "2130706433": ["127.0.0.1"],  # decimal-encoded loopback
+    "multi.example": ["93.184.216.40", "93.184.216.41"],
 }
 
 
@@ -200,3 +201,53 @@ def test_fetch_rejects_oversize_and_non_html() -> None:
         ),
     )
     assert (pdf, ctype) == (b"%PDF-1.7", "application/pdf")
+
+
+def test_fetch_tries_next_validated_address_when_connect_fails() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "93.184.216.40":
+            raise httpx.ConnectError("connection refused", request=request)
+        return html_ok(request)
+
+    data, ctype = fetch_url(
+        "https://multi.example/", resolver=resolver, transport=make_transport(handler, seen)
+    )
+    assert (data, ctype) == (b"<p>hi</p>", "text/html")
+    assert [r.url.host for r in seen] == ["93.184.216.40", "93.184.216.41"]
+    assert all(r.headers["host"] == "multi.example" for r in seen)
+
+    def all_down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    with pytest.raises(FetchError):
+        fetch_url(
+            "https://multi.example/", resolver=resolver, transport=make_transport(all_down, [])
+        )
+
+
+def test_fetch_enforces_overall_download_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [0.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    monkeypatch.setattr("app.ingest.fetch.time.monotonic", fake_monotonic)
+
+    def slow_drip(_: httpx.Request) -> httpx.Response:
+        def body() -> Iterator[bytes]:
+            for _ in range(100):
+                clock[0] += 5.0  # each byte arrives 5 s after the previous one
+                yield b"x"
+
+        return httpx.Response(200, headers={"content-type": "text/plain"}, content=body())
+
+    with pytest.raises(FetchError, match="deadline"):
+        fetch_url(
+            "http://public.example/",
+            resolver=resolver,
+            transport=make_transport(slow_drip, []),
+            download_timeout=60.0,
+        )
+    assert clock[0] < 100 * 5.0  # gave up early, did not drain the drip

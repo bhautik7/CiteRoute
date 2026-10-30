@@ -132,3 +132,27 @@ def test_chunker_falls_back_to_estimate_with_warning(
         monkeypatch.undo()
         chunker.reset_tokenizer()
     assert chunker.tokenizer_name() == "cl100k_base"
+
+
+def test_chunker_handles_multi_megabyte_single_section_quickly() -> None:
+    import time
+
+    text = _prose(600_000)  # ~3.5 MB, no headings, no paragraph breaks
+    assert len(text) > 3_000_000
+    doc = ParsedDoc(title="t", sections=[Section(heading_path=[], text=text)])
+    started = time.monotonic()
+    chunks = chunk(doc, max_tokens=500, overlap=50)
+    elapsed = time.monotonic() - started
+    assert elapsed < 30
+    assert len(chunks) > 1000
+    assert all(len(CL100K.encode(c.text)) <= 500 for c in chunks)
+    assert all(c.text in text for c in chunks[:50])
+
+
+def test_chunker_tolerates_lone_surrogates() -> None:
+    text = "before \ud800 after " * 50
+    doc = ParsedDoc(title="t", sections=[Section(heading_path=[], text=text)])
+    chunks = chunk(doc, max_tokens=20, overlap=5)
+    assert chunks
+    assert all(count_tokens(c.text) <= 20 for c in chunks)
+    assert count_tokens("x \ud800 y") > 0

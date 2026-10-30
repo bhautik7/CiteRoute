@@ -69,3 +69,21 @@ def test_parse_unsupported_and_corrupt_raise_parse_error() -> None:
         parse(b"not a zip", "broken.docx")
     with pytest.raises(ParseError):
         parse(b"\x00\x01\x02binary", "binary.txt")
+
+
+def test_parse_uses_fallback_title_instead_of_filename_stem() -> None:
+    key = "owner/" + "a" * 64 + ".txt"
+    assert parse(b"hello", key, fallback_title="meeting-notes").title == "meeting-notes"
+    assert parse(b"# Real Title\n\nbody", "x.md", fallback_title="fb").title == "Real Title"
+    assert parse(b"hello", "notes.txt").title == "notes"  # backward compatible
+
+
+def test_parse_wraps_unexpected_parser_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.ingest import parsers
+
+    def explode(data: bytes, filename: str) -> parsers.ParsedDoc:
+        raise KeyError("internal library bug")
+
+    monkeypatch.setitem(parsers._PARSERS, ".txt", explode)
+    with pytest.raises(ParseError, match="Could not parse"):
+        parse(b"hello", "a.txt")

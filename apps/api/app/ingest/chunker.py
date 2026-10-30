@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 ENCODING_NAME = "cl100k_base"
 FALLBACK_NAME = "regex-estimate"
 _TOKEN_RE = re.compile(r"\w+|[^\w\s]")
+_SURROGATES = re.compile(r"[\ud800-\udfff]")
+MAX_PIECE_CHARS = 200_000
 
 
 @dataclass
@@ -56,7 +58,34 @@ def tokenizer_name() -> str:
     return ENCODING_NAME if _encoding() is not None else FALLBACK_NAME
 
 
+def _scrub(text: str) -> str:
+    """Lone surrogates cannot be UTF-8 encoded; replace them with U+FFFD."""
+    return _SURROGATES.sub("\ufffd", text)
+
+
+def _pieces(text: str, limit: int = MAX_PIECE_CHARS) -> list[str]:
+    """Split very large sections at paragraph/line/word breaks so tokenising stays
+    bounded in memory (windows do not overlap across these cuts)."""
+    out: list[str] = []
+    start, n = 0, len(text)
+    while n - start > limit:
+        stop = start + limit
+        cut = -1
+        for sep in ("\n\n", "\n", " "):
+            cut = text.rfind(sep, start + limit // 2, stop)
+            if cut != -1:
+                cut += len(sep)
+                break
+        if cut == -1:
+            cut = stop
+        out.append(text[start:cut])
+        start = cut
+    out.append(text[start:])
+    return out
+
+
 def count_tokens(text: str) -> int:
+    text = _scrub(text)
     enc = _encoding()
     if enc is None:
         return len(_TOKEN_RE.findall(text))
@@ -76,23 +105,26 @@ def _boundaries(text: str) -> list[int | None]:
         starts: list[int | None] = [s for s, _ in spans]
         return [*starts, spans[-1][1]]
 
-    char_at_byte: dict[int, int] = {}
-    pos = 0
-    for i, ch in enumerate(text):
-        char_at_byte[pos] = i
-        pos += len(ch.encode("utf-8"))
-    char_at_byte[pos] = len(text)
-
+    # Walk token bytes, decoding incrementally: a boundary is clean once the pending
+    # bytes decode as whole characters (memory stays O(tokens), no per-char map).
     bounds: list[int | None] = [0]
-    pos = 0
+    char_pos = 0
+    pending = b""
     for token in enc.encode(text, disallowed_special=()):
-        pos += len(enc.decode_single_token_bytes(token))
-        bounds.append(char_at_byte.get(pos))
+        pending += enc.decode_single_token_bytes(token)
+        try:
+            char_pos += len(pending.decode("utf-8"))
+        except UnicodeDecodeError:
+            bounds.append(None)  # token ends inside a multi-byte character
+            continue
+        pending = b""
+        bounds.append(char_pos)
     return bounds
 
 
 def tokenize(text: str) -> list[str]:
     """Token texts (tokens that split a character are merged so pieces stay valid)."""
+    text = _scrub(text)
     bounds = [b for b in _boundaries(text) if b is not None]
     return [text[a:b] for a, b in zip(bounds, bounds[1:], strict=False) if a != b]
 
@@ -140,7 +172,12 @@ def chunk(doc: ParsedDoc, max_tokens: int = 500, overlap: int = 50) -> list[Chun
 
     chunks: list[Chunk] = []
     for section in doc.sections:
-        for piece in _window_texts(section.text, max_tokens, overlap):
+        windows = (
+            w
+            for part in _pieces(_scrub(section.text))
+            for w in _window_texts(part, max_tokens, overlap)
+        )
+        for piece in windows:
             chunks.append(
                 Chunk(ord=len(chunks), text=piece, heading_path=list(section.heading_path))
             )

@@ -1,9 +1,12 @@
 import asyncio
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
 
 from app.ingest.chunker import Chunk
 from app.ingest.fetch import UnsafeURL
@@ -217,7 +220,8 @@ def test_transient_error_retries_then_marks_failed(
     doc = client.get(f"/documents/{body['id']}", headers=owner).json()
     assert len(attempts) == tasks.MAX_RETRIES + 1
     assert doc["status"] == "failed"
-    assert "vector store unavailable" in doc["error"]
+    assert doc["error"] == f"Ingestion failed after {tasks.MAX_RETRIES + 1} attempts"
+    assert "vector store unavailable" not in doc["error"]  # detail is logged, not stored
 
 
 def test_transient_error_then_success_marks_ready(
@@ -393,3 +397,184 @@ def test_upload_requires_a_file_field(client: TestClient, owner: dict[str, str])
         "/documents", headers={**owner, "content-type": "application/json"}, content=b"{}"
     )
     assert resp.status_code in (415, 422)
+
+
+def test_ingested_txt_keeps_filename_stem_as_title(
+    client: TestClient, owner: dict[str, str]
+) -> None:
+    _, body = _upload(client, owner, "meeting-notes.txt", b"discussed the roadmap")
+    doc = client.get(f"/documents/{body['id']}", headers=owner).json()
+    assert doc["status"] == "ready"
+    assert doc["title"] == "meeting-notes"
+
+
+def test_reupload_of_failed_document_requeues_it(
+    client: TestClient, owner: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def down(document: Document, chunks: list[Chunk]) -> None:
+        raise ConnectionError("vector store down")
+
+    monkeypatch.setattr(tasks, "index_chunks", down)
+    code, first = _upload(client, owner, "r.txt", b"retry me later")
+    assert code == 202
+    assert client.get(f"/documents/{first['id']}", headers=owner).json()["status"] == "failed"
+
+    indexed: list[str] = []
+    monkeypatch.setattr(tasks, "index_chunks", lambda d, c: indexed.append(str(d.id)))
+    code, second = _upload(client, owner, "r.txt", b"retry me later")
+    assert code == 202
+    assert second["id"] == first["id"]
+    assert indexed == [first["id"]]
+    doc = client.get(f"/documents/{first['id']}", headers=owner).json()
+    assert doc["status"] == "ready"
+    assert doc["error"] is None
+
+
+def test_enqueue_failure_stores_generic_error(
+    client: TestClient, owner: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broker_down(document_id: str) -> None:
+        raise ConnectionError("redis://secret-host:6379 refused")
+
+    monkeypatch.setattr(tasks.ingest_document, "delay", broker_down)
+    code, body = _upload(client, owner, "q.txt", b"queue me")
+    assert code == 202
+    assert body["status"] == "failed"
+    assert body["error"] == "Could not queue ingestion"
+
+
+def test_parser_crash_marks_failed_without_retries(
+    client: TestClient, owner: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ingest import parsers
+
+    calls: list[int] = []
+
+    def explode(data: bytes, filename: str) -> parsers.ParsedDoc:
+        calls.append(1)
+        raise IndexError("library bug")
+
+    monkeypatch.setitem(parsers._PARSERS, ".txt", explode)
+    _, body = _upload(client, owner, "crash.txt", b"anything")
+    doc = client.get(f"/documents/{body['id']}", headers=owner).json()
+    assert calls == [1]
+    assert doc["status"] == "failed"
+    assert doc["error"].startswith("Could not parse document")
+
+
+def _delete_row(document_id: str) -> None:
+    from sqlalchemy import delete
+
+    from app import db
+
+    with db.new_session() as s:
+        s.execute(delete(Document).where(Document.id == uuid.UUID(document_id)))
+        s.commit()
+
+
+def test_document_deleted_during_indexing_has_its_chunks_removed(
+    client: TestClient, owner: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    removed: list[str] = []
+    monkeypatch.setattr(tasks, "delete_chunks", lambda d: removed.append(str(d.id)))
+
+    def index_then_deleted(document: Document, chunks: list[Chunk]) -> None:
+        _delete_row(str(document.id))  # concurrent DELETE lands mid-indexing
+
+    monkeypatch.setattr(tasks, "index_chunks", index_then_deleted)
+    _, body = _upload(client, owner, "gone.txt", b"short lived")
+    assert removed == [body["id"]]
+    assert client.get(f"/documents/{body['id']}", headers=owner).status_code == 404
+
+
+def test_document_deleted_before_indexing_is_not_indexed(
+    client: TestClient, owner: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    indexed: list[str] = []
+    monkeypatch.setattr(tasks, "index_chunks", lambda d, c: indexed.append(str(d.id)))
+    from app.ingest.chunker import chunk as real_chunk
+
+    def chunk_then_deleted(doc: object, *args: object, **kwargs: object) -> list[Chunk]:
+        result = real_chunk(doc)  # type: ignore[arg-type]
+        _delete_row(current[0])
+        return result
+
+    current: list[str] = []
+    real_delay = tasks.ingest_document.delay
+
+    def remember(document_id: str) -> object:
+        current.append(document_id)
+        return real_delay(document_id)
+
+    monkeypatch.setattr(tasks.ingest_document, "delay", remember)
+    monkeypatch.setattr("app.worker.tasks.chunk", chunk_then_deleted)
+    _upload(client, owner, "early.txt", b"deleted before indexing")
+    assert indexed == []
+
+
+def test_delete_keeps_object_shared_with_another_document(
+    client: TestClient,
+    owner: dict[str, str],
+    engine: Engine,
+    object_store: LocalObjectStore,
+) -> None:
+    _, body = _upload(client, owner, "shared.txt", b"shared bytes")
+    with Session(engine) as s:
+        original = s.get(Document, uuid.UUID(str(body["id"])))
+        assert original is not None
+        twin = Document(
+            workspace="owner",
+            title="twin",
+            source_type="upload",
+            source_uri="twin.txt",
+            content_hash="f" * 64,
+            storage_key=original.storage_key,
+            status="ready",
+        )
+        s.add(twin)
+        s.commit()
+        twin_id = str(twin.id)
+
+    def stored() -> list[Path]:
+        return [p for p in object_store.root.rglob("*") if p.is_file()]
+
+    assert client.delete(f"/documents/{body['id']}", headers=owner).status_code == 204
+    assert len(stored()) == 1  # still referenced by the twin
+    assert client.delete(f"/documents/{twin_id}", headers=owner).status_code == 204
+    assert stored() == []
+
+
+def test_url_reingest_with_changed_content_replaces_document(
+    client: TestClient,
+    owner: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    object_store: LocalObjectStore,
+) -> None:
+    from app.main import app
+
+    versions = [b"<html><body><p>Version one of the page body text.</p></body></html>"]
+    app.dependency_overrides[documents.get_fetcher] = lambda: (
+        lambda url, n: (
+            versions[-1],
+            "text/html",
+        )
+    )
+    removed: list[str] = []
+    monkeypatch.setattr(tasks, "delete_chunks", lambda d: removed.append(str(d.id)))
+    url = "https://blog.example/post"
+
+    first = client.post("/documents/url", headers=owner, json={"url": url})
+    assert first.status_code == 202
+    same = client.post("/documents/url", headers=owner, json={"url": url})
+    assert same.status_code == 200
+    assert same.json()["id"] == first.json()["id"]
+
+    versions.append(b"<html><body><p>Version two, the page was edited.</p></body></html>")
+    second = client.post("/documents/url", headers=owner, json={"url": url})
+    assert second.status_code == 202
+    assert second.json()["id"] != first.json()["id"]
+    assert removed == [first.json()["id"]]
+    assert client.get(f"/documents/{first.json()['id']}", headers=owner).status_code == 404
+    listing = client.get("/documents", headers=owner).json()
+    assert [d["id"] for d in listing] == [second.json()["id"]]
+    assert len([p for p in object_store.root.rglob("*") if p.is_file()]) == 1
