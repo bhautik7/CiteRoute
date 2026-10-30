@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     jwt_secret: str = ""
     token_ttl_minutes: int = 60 * 24
 
+    # Browser origins allowed by CORS (comma-separated; "*" is never accepted)
+    cors_origins: str = "http://localhost:3000"
+
     # Celery / Redis
     redis_url: str = "redis://localhost:6379/0"
     celery_always_eager: bool = False
@@ -84,6 +87,10 @@ class Settings(BaseSettings):
     llm_breaker_cooldown_seconds: float = 30.0
     llm_breaker_auth_cooldown_seconds: float = 600.0  # after 401/403
     chaos_llm_fail_rate: float = 0.0  # fault injection (Task 17); 0.0 disables
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip() and o.strip() != "*"]
 
     @property
     def sqlalchemy_url(self) -> str:
