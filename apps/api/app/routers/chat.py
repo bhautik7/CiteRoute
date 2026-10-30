@@ -1,0 +1,496 @@
+"""Chat: ``POST /chat/stream`` (Server-Sent Events) and chat session history.
+
+Event stream (``event: <name>`` + one ``data: <json>`` line + blank line):
+
+* ``route {tier, model}`` -> ``token {text}``* -> ``citations [...]`` -> ``done {message_id,
+  session_id[, truncated]}``; ``error {code}`` replaces the remainder on failure. Codes are
+  stable and never carry provider text: ``retrieval_failed``, ``llm_stream_interrupted``,
+  ``internal_error``. (``llm_unavailable`` is not emitted: when every provider is down the
+  answer degrades to a retrieval-only one, see below.)
+* While waiting for the model, a ``: keep-alive`` comment is sent every
+  ``HEARTBEAT_SECONDS`` so proxies keep the connection open.
+
+Flow: the user message is committed (new or workspace-owned session) before the response
+starts. Retrieval (incl. the history-aware query rewrite) and routing are blocking and run
+in the threadpool; DB work too. Then:
+
+* no hits -> a fixed "no sources" answer, without calling the router or an LLM;
+* all providers down before the first token -> a sources-only answer listing the top
+  passages, ``route {tier: "none", model: "retrieval-only"}``;
+* failure after tokens were streamed -> ``error {code: "llm_stream_interrupted"}``; the
+  streamed text is saved with status ``incomplete``;
+* client disconnect -> the LLM stream is closed and the partial answer is saved as
+  ``incomplete``;
+* model stopped early (length/safety) -> message status ``truncated`` and
+  ``done.truncated = true``.
+
+Every saved assistant answer gets a ``RouteLog`` (tier, router score, the model that
+actually served, latency from request start, estimated tokens and cost).
+"""
+
+import asyncio
+import contextlib
+import json
+import logging
+import re
+import time
+import uuid
+from collections.abc import AsyncGenerator, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Annotated, Any, Protocol
+
+import anyio
+from anyio import from_thread
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from starlette.responses import StreamingResponse
+from starlette.types import Send
+
+from app import answering, cost, db, llm, routing
+from app.db import get_db
+from app.deps import Principal, get_principal
+from app.llm import AllProvidersDown, LLMClient, LLMStream, LLMStreamError
+from app.models import ChatSession, Message, MessageStatus, RouteLog
+from app.retrieval import Retriever
+from app.routing import Router
+from app.vectorstore import Hit
+
+log = logging.getLogger(__name__)
+router = APIRouter(prefix="/chat", tags=["chat"])
+
+MAX_MESSAGE_CHARS = 4000
+HISTORY_FETCH = 20  # newest messages loaded before trimming (answering.trim_history)
+HEARTBEAT_SECONDS = 15.0
+REWRITE_TIMEOUT_SECONDS = 4.0
+SESSION_LIST_LIMIT = 50
+TITLE_CHARS = 80
+CANNED_WORDS_PER_TOKEN = 8
+HEARTBEAT = ": keep-alive\n\n"
+SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+
+# -- dependencies ---------------------------------------------------------------------
+
+
+class RetrieverLike(Protocol):
+    def retrieve(self, query: str, history: list[Message], workspace: str) -> list[Hit]: ...
+
+
+class LLMQueryRewriter:
+    """Sync ``Rewriter`` for ``Retriever`` backed by the async LLM client (weak tier).
+
+    ``Retriever.retrieve`` runs in a threadpool worker; this bridges back to the API's
+    event loop with ``anyio.from_thread.run`` so the singleton ``LLMClient`` (whose httpx
+    clients belong to that loop) is used on its own loop. Bounded by ``timeout``; any
+    failure raises, and ``Retriever`` then searches with the original query. Called from
+    a thread anyio did not start (e.g. a Celery worker) it raises ``RuntimeError``, with
+    the same fallback.
+    """
+
+    def __init__(self, client: LLMClient, timeout: float = REWRITE_TIMEOUT_SECONDS) -> None:
+        self._client = client
+        self._timeout = timeout
+
+    def __call__(self, query: str, history: list[Message]) -> str:
+        return from_thread.run(self._rewrite, query, history)
+
+    async def _rewrite(self, query: str, history: list[Message]) -> str:
+        stream = self._client.stream("weak", answering.build_rewrite_prompt(query, history))
+        parts: list[str] = []
+        try:
+            with anyio.fail_after(self._timeout):
+                async for token in stream:
+                    parts.append(token)
+                    text = "".join(parts).strip()
+                    if "\n" in text or len(text) > answering.REWRITE_MAX_CHARS:
+                        break  # the query is the first line; stop paying for the rest
+        finally:
+            await stream.aclose()
+        return answering.clean_rewrite("".join(parts))
+
+
+def get_chat_llm() -> LLMClient:
+    return llm.get_llm_client()
+
+
+def get_chat_router() -> Router:
+    return routing.get_router()
+
+
+def get_retriever(client: Annotated[LLMClient, Depends(get_chat_llm)]) -> RetrieverLike:
+    return Retriever(rewriter=LLMQueryRewriter(client))
+
+
+# -- schemas --------------------------------------------------------------------------
+
+
+class ChatRequest(BaseModel):
+    session_id: uuid.UUID | None = None
+    message: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
+
+    @field_validator("message")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("message must not be blank")
+        return value
+
+
+class SessionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    title: str | None
+    created_at: datetime
+
+
+class MessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    role: str
+    content: str
+    status: str
+    created_at: datetime
+
+
+class SessionDetail(SessionOut):
+    messages: list[MessageOut]
+
+
+# -- persistence (sync; always called through the threadpool) -------------------------
+
+
+class SessionNotFound(LookupError):
+    pass
+
+
+@dataclass(frozen=True)
+class Turn:
+    session_id: uuid.UUID
+    history: list[Message]  # trimmed, chronological, excludes the new user message
+
+
+@dataclass
+class Answer:
+    tier: str
+    score: float
+    model: str
+    tokens_in: int = 0
+    generated: bool = False  # produced by an LLM: tokens and cost are logged
+    parts: list[str] = field(default_factory=list)
+
+    @property
+    def text(self) -> str:
+        return "".join(self.parts)
+
+
+def _start_turn(workspace: str, session_id: uuid.UUID | None, text: str) -> Turn:
+    with db.new_session() as s:
+        history: list[Message] = []
+        if session_id is None:
+            chat_session = ChatSession(
+                workspace=workspace, title=answering.snippet(text, TITLE_CHARS)
+            )
+            s.add(chat_session)
+            s.flush()
+        else:
+            found = s.get(ChatSession, session_id)
+            if found is None or found.workspace != workspace:
+                raise SessionNotFound
+            chat_session = found
+            recent = s.scalars(
+                select(Message)
+                .where(Message.session_id == chat_session.id)
+                .order_by(Message.created_at.desc())
+                .limit(HISTORY_FETCH)
+            ).all()
+            history = answering.trim_history(list(reversed(recent)))
+        s.add(Message(session_id=chat_session.id, role="user", content=text))
+        s.commit()
+        return Turn(chat_session.id, history)
+
+
+def _save_answer(
+    session_id: uuid.UUID, answer: Answer, msg_status: MessageStatus, latency_ms: int
+) -> uuid.UUID:
+    content = answer.text
+    tokens_in = answer.tokens_in if answer.generated else 0
+    tokens_out = cost.count_tokens(content) if answer.generated else 0
+    est = cost.estimate(answer.model, tokens_in, tokens_out) if answer.generated else 0.0
+    with db.new_session() as s:
+        msg = Message(session_id=session_id, role="assistant", content=content, status=msg_status)
+        s.add(msg)
+        s.flush()
+        s.add(
+            RouteLog(
+                message_id=msg.id,
+                tier=answer.tier,
+                score=answer.score,
+                model=answer.model[:128],
+                latency_ms=latency_ms,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                est_cost=est,
+            )
+        )
+        s.commit()
+        return msg.id
+
+
+# -- SSE ------------------------------------------------------------------------------
+
+
+def sse(event: str, data: Any) -> str:
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return f"event: {event}\ndata: {payload}\n\n"  # json.dumps escapes newlines
+
+
+def _word_chunks(text: str, words: int = CANNED_WORDS_PER_TOKEN) -> list[str]:
+    pieces = re.findall(r"\s*\S+\s*", text) or [text]
+    return ["".join(pieces[i : i + words]) for i in range(0, len(pieces), words)]
+
+
+async def _pump(stream: LLMStream, interval: float) -> AsyncGenerator[str | None]:
+    """Tokens from ``stream``; ``None`` each ``interval`` seconds without one (heartbeat).
+
+    On exit (end, error, cancellation or close) the pending read is cancelled and the
+    LLM stream closed, which closes the provider's HTTP response.
+    """
+    pending: asyncio.Task[str] | None = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(stream.__anext__())
+            done, _ = await asyncio.wait({pending}, timeout=interval)
+            if not done:
+                yield None
+                continue
+            finished, pending = pending, None
+            try:
+                token = finished.result()
+            except StopAsyncIteration:
+                return
+            yield token
+    finally:
+        with anyio.CancelScope(shield=True):
+            if pending is not None:
+                pending.cancel()
+                with contextlib.suppress(BaseException):
+                    await pending
+            try:
+                await stream.aclose()
+            except Exception:  # cleanup only
+                log.debug("closing LLM stream failed", exc_info=True)
+
+
+class SSEResponse(StreamingResponse):
+    """Closes the event generator deterministically when the client goes away.
+
+    Starlette cancels the response on ``http.disconnect`` (ASGI < 2.4) but on a failed
+    ``send`` (ASGI >= 2.4) it just stops iterating; closing here runs the generator's
+    cleanup (stop the LLM stream, save the partial answer) right away instead of at GC.
+    """
+
+    media_type = "text/event-stream"
+
+    async def stream_response(self, send: Send) -> None:
+        iterator = self.body_iterator
+        try:
+            await super().stream_response(send)
+        finally:
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                with anyio.CancelScope(shield=True):
+                    await aclose()
+
+
+class _Exchange:
+    """One question -> answer exchange, as SSE frames."""
+
+    def __init__(
+        self,
+        turn: Turn,
+        query: str,
+        workspace: str,
+        retriever: RetrieverLike,
+        chat_router: Router,
+        client: LLMClient,
+    ) -> None:
+        self._turn = turn
+        self._query = query
+        self._workspace = workspace
+        self._retriever = retriever
+        self._router = chat_router
+        self._client = client
+        self._started = time.monotonic()
+        self._answer: Answer | None = None  # set once answer text starts streaming
+        self._saved = False
+
+    async def events(self) -> AsyncGenerator[str]:
+        try:
+            async with contextlib.aclosing(self._run()) as frames:
+                async for frame in frames:
+                    yield frame
+        except Exception:
+            log.exception("chat stream failed")
+            yield sse("error", {"code": "internal_error"})
+        finally:
+            if self._answer is not None and not self._saved:
+                # client went away (or an unexpected error): keep what was streamed
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await self._save(self._answer, "incomplete")
+                    except Exception:
+                        log.exception("could not save partial answer")
+
+    async def _save(self, answer: Answer, msg_status: MessageStatus) -> uuid.UUID:
+        self._saved = True  # before awaiting: the cleanup path must never save twice
+        latency_ms = int((time.monotonic() - self._started) * 1000)
+        return await run_in_threadpool(
+            _save_answer, self._turn.session_id, answer, msg_status, latency_ms
+        )
+
+    def _done(self, message_id: uuid.UUID, truncated: bool = False) -> str:
+        payload: dict[str, Any] = {
+            "message_id": str(message_id),
+            "session_id": str(self._turn.session_id),
+        }
+        if truncated:
+            payload["truncated"] = True
+        return sse("done", payload)
+
+    async def _run(self) -> AsyncGenerator[str]:
+        try:
+            hits = await run_in_threadpool(
+                self._retriever.retrieve, self._query, self._turn.history, self._workspace
+            )
+        except Exception as exc:
+            log.warning("retrieval failed (%s)", type(exc).__name__)
+            yield sse("error", {"code": "retrieval_failed"})
+            return
+        if not hits:
+            no_sources = Answer("none", 0.0, "no-sources")
+            async for frame in self._canned(no_sources, answering.NO_SOURCES_MESSAGE, []):
+                yield frame
+            return
+
+        sources = answering.select_sources(hits)
+        cites = answering.citations(sources)
+        route = await run_in_threadpool(self._router.route, self._query, sources)
+        prompt = answering.build_prompt(self._query, sources, self._turn.history)
+        answer = Answer(
+            route.tier, route.score, "", cost.count_message_tokens(prompt), generated=True
+        )
+        stream = self._client.stream(route.tier, prompt)
+        try:
+            async with contextlib.aclosing(_pump(stream, HEARTBEAT_SECONDS)) as tokens:
+                async for token in tokens:
+                    if token is None:
+                        yield HEARTBEAT
+                        continue
+                    if self._answer is None:
+                        served = stream.served_by
+                        answer.model = served.model if served is not None else "unknown"
+                        self._answer = answer
+                        yield sse("route", {"tier": answer.tier, "model": answer.model})
+                    answer.parts.append(token)
+                    yield sse("token", {"text": token})
+        except AllProvidersDown:
+            log.warning("all LLM providers down (tier %s); retrieval-only answer", route.tier)
+            degraded = Answer("none", route.score, "retrieval-only")
+            text = answering.retrieval_only_answer(sources)
+            async for frame in self._canned(degraded, text, cites):
+                yield frame
+            return
+        except LLMStreamError:
+            log.warning("LLM stream interrupted after %d tokens", len(answer.parts))
+            if self._answer is not None:
+                await self._save(answer, "incomplete")
+            yield sse("error", {"code": "llm_stream_interrupted"})
+            return
+
+        if self._answer is None:  # the client never yields an empty served stream
+            self._answer = answer
+            yield sse("route", {"tier": answer.tier, "model": answer.model or "unknown"})
+        yield sse("citations", cites)
+        message_id = await self._save(answer, "truncated" if stream.truncated else "complete")
+        yield self._done(message_id, truncated=stream.truncated)
+
+    async def _canned(
+        self, answer: Answer, text: str, cites: Sequence[dict[str, Any]]
+    ) -> AsyncGenerator[str]:
+        """A fixed answer streamed like a model's (no router, no LLM)."""
+        self._answer = answer
+        yield sse("route", {"tier": answer.tier, "model": answer.model})
+        for piece in _word_chunks(text):
+            answer.parts.append(piece)
+            yield sse("token", {"text": piece})
+        yield sse("citations", list(cites))
+        message_id = await self._save(answer, "complete")
+        yield self._done(message_id)
+
+
+# -- endpoints ------------------------------------------------------------------------
+
+
+@router.post(
+    "/stream",
+    response_class=SSEResponse,
+    responses={200: {"content": {"text/event-stream": {}}, "description": "SSE stream"}},
+)
+async def chat_stream(
+    body: ChatRequest,
+    principal: Annotated[Principal, Depends(get_principal)],
+    retriever: Annotated[RetrieverLike, Depends(get_retriever)],
+    chat_router: Annotated[Router, Depends(get_chat_router)],
+    client: Annotated[LLMClient, Depends(get_chat_llm)],
+) -> SSEResponse:
+    try:
+        turn = await run_in_threadpool(
+            _start_turn, principal.workspace, body.session_id, body.message
+        )
+    except SessionNotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Chat session not found") from None
+    exchange = _Exchange(turn, body.message, principal.workspace, retriever, chat_router, client)
+    headers = {**SSE_HEADERS, "X-Session-Id": str(turn.session_id)}
+    return SSEResponse(exchange.events(), headers=headers)
+
+
+@router.get("/sessions", response_model=list[SessionOut])
+def list_sessions(
+    principal: Annotated[Principal, Depends(get_principal)],
+    session: Annotated[Session, Depends(get_db)],
+) -> list[ChatSession]:
+    stmt = (
+        select(ChatSession)
+        .where(ChatSession.workspace == principal.workspace)
+        .order_by(ChatSession.created_at.desc())
+        .limit(SESSION_LIST_LIMIT)
+    )
+    return list(session.scalars(stmt))
+
+
+@router.get("/sessions/{session_id}", response_model=SessionDetail)
+def get_session(
+    session_id: uuid.UUID,
+    principal: Annotated[Principal, Depends(get_principal)],
+    session: Annotated[Session, Depends(get_db)],
+) -> SessionDetail:
+    chat_session = session.get(ChatSession, session_id)
+    if chat_session is None or chat_session.workspace != principal.workspace:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Chat session not found")
+    messages = session.scalars(
+        select(Message).where(Message.session_id == session_id).order_by(Message.created_at)
+    ).all()
+    return SessionDetail(
+        id=chat_session.id,
+        title=chat_session.title,
+        created_at=chat_session.created_at,
+        messages=[MessageOut.model_validate(m) for m in messages],
+    )

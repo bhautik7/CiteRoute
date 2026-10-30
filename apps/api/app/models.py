@@ -8,6 +8,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base
 
 DocumentStatus = Literal["pending", "processing", "ready", "failed"]
+MessageStatus = Literal["complete", "incomplete", "truncated"]
 
 
 def _now() -> datetime:
@@ -51,6 +52,10 @@ class Message(Base):
     )
     role: Mapped[str] = mapped_column(String(16))
     content: Mapped[str] = mapped_column(Text)
+    # complete | incomplete (stream failed or client left) | truncated (model stopped early)
+    status: Mapped[MessageStatus] = mapped_column(
+        String(16), default="complete", server_default="complete"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
