@@ -17,9 +17,37 @@ class Settings(BaseSettings):
     # Browser origins allowed by CORS (comma-separated; "*" is never accepted)
     cors_origins: str = "http://localhost:3000"
 
-    # Celery / Redis
+    # Celery / Redis (Upstash in production: rediss:// URLs are supported)
     redis_url: str = "redis://localhost:6379/0"
     celery_always_eager: bool = False
+    # Idle worker issues one BRPOP per interval (Upstash bills per command): see celery_app
+    celery_broker_polling_interval_seconds: float = 30.0
+    celery_visibility_timeout_seconds: int = 3600  # > longest ingestion task (acks_late)
+
+    # API-side Redis client (rate limiter, query-embedding cache): short timeouts and a
+    # circuit breaker so a Redis outage never blocks requests or adds per-request latency.
+    redis_socket_timeout_seconds: float = 1.0
+    redis_connect_timeout_seconds: float = 2.0  # TLS handshake to Upstash included
+    redis_breaker_cooldown_seconds: float = 30.0
+
+    # Rate limits (fixed window; requests per window; 0 disables a limit). Login and demo
+    # are keyed by client IP, chat by the authenticated principal's subject.
+    rate_limit_login_requests: int = 10
+    rate_limit_login_window_seconds: int = 300
+    rate_limit_demo_requests: int = 20
+    rate_limit_demo_window_seconds: int = 3600
+    rate_limit_chat_requests: int = 10
+    rate_limit_chat_window_seconds: int = 60
+    # Reverse proxies in front of the API whose X-Forwarded-For entries are trusted. 0
+    # ignores the header (it is client-controlled and trivially spoofed without a proxy).
+    trusted_proxy_hops: int = 0
+
+    # Query-embedding cache in Redis (0 disables)
+    query_embedding_cache_ttl_seconds: int = 7 * 24 * 3600
+
+    # GET /healthz/deep: per-dependency timeout and how long a report is reused
+    deep_health_timeout_seconds: float = 2.0
+    deep_health_cache_seconds: float = 15.0
 
     # Raw object storage: "local" (directory) or "r2" (S3-compatible via boto3)
     storage_backend: str = "local"

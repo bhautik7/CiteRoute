@@ -58,6 +58,7 @@ from app.db import get_db
 from app.deps import Principal, get_principal
 from app.llm import AllProvidersDown, LLMClient, LLMStream, LLMStreamError
 from app.models import ChatSession, Message, MessageStatus, RouteLog
+from app.ratelimit import limit_chat
 from app.retrieval import Retriever
 from app.routing import Router
 from app.vectorstore import Hit
@@ -471,7 +472,12 @@ class _Exchange:
 @router.post(
     "/stream",
     response_class=SSEResponse,
-    responses={200: {"content": {"text/event-stream": {}}, "description": "SSE stream"}},
+    # per principal; a dependency, so a 429 is returned before the stream starts
+    dependencies=[Depends(limit_chat)],
+    responses={
+        200: {"content": {"text/event-stream": {}}, "description": "SSE stream"},
+        429: {"description": "Rate limited (see Retry-After)"},
+    },
 )
 async def chat_stream(
     body: ChatRequest,

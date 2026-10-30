@@ -44,10 +44,11 @@ from qdrant_client import QdrantClient
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
-from app import answering, cost, db, embeddings, storage, vectorstore
+from app import answering, cost, db, embeddings, redis_client, storage, vectorstore
 from app.config import get_settings
 from app.db import Base
 from app.embeddings import Embedder
+from app.redis_client import RedisGuard
 from app.rerank import Reranker, RerankerLike, get_reranker
 from app.retrieval import Retriever
 from app.routing import Router
@@ -105,7 +106,8 @@ def _patched(target: object, name: str, value: object) -> Iterator[None]:
 @contextlib.contextmanager
 def eval_environment(embedder: Embedder, dim: int, workdir: Path) -> Iterator[VectorStore]:
     """Point the app's DB, object store, embedder and vector store at throwaway local
-    instances for the duration of the block (the same seams the tests use)."""
+    instances for the duration of the block (the same seams the tests use). Redis (the
+    query-embedding cache) is disabled so runs are hermetic and never reuse vectors."""
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
@@ -117,6 +119,8 @@ def eval_environment(embedder: Embedder, dim: int, workdir: Path) -> Iterator[Ve
         stack.enter_context(_patched(storage, "get_object_store", lambda: objects))
         stack.enter_context(_patched(embeddings, "get_embedder", lambda: embedder))
         stack.enter_context(_patched(vectorstore, "get_vector_store", lambda: store))
+        no_redis = RedisGuard(None)
+        stack.enter_context(_patched(redis_client, "get_redis_guard", lambda: no_redis))
         yield store
     engine.dispose()
 

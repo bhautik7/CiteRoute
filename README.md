@@ -99,6 +99,38 @@ as code, more analysis phrasing, a 20-word long-question cutoff, threshold 0.3).
 100% agreement as a smoke test, not a generalisation claim; a held-out set would be the next
 step. `--live` runs give the real embedding/reranker numbers.
 
+### Operations (free tiers)
+
+- **Rate limits.** `POST /auth/login` and `POST /auth/demo` are limited per client IP, and
+  `POST /chat/stream` per user (the owner, or each demo visitor). Over the limit the API
+  answers `429` with `Retry-After`, before any chat streaming starts. Limits are fixed
+  windows in Redis, one pipelined `INCR`+`EXPIRE` per check (`RATE_LIMIT_*` in
+  `.env.example`). If Redis is unreachable the limiter **fails open**: it logs one warning
+  and skips Redis for `REDIS_BREAKER_COOLDOWN_SECONDS`, so users are neither blocked nor
+  slowed down. `X-Forwarded-For` is ignored unless `TRUSTED_PROXY_HOPS` is set. Behind a
+  hosting proxy (such as a Hugging Face Space), set it to the number of proxies in front of
+  the API, otherwise all visitors share the proxy's IP.
+- **Query-embedding cache.** Query embeddings are cached in Redis for
+  `QUERY_EMBEDDING_CACHE_TTL_SECONDS` (default 7 days), keyed by a hash of the embedder,
+  model, dimension and text. They are stored as float32. A repeated question skips the
+  Gemini embedding call. Embeddings hold no workspace data, and every search still filters
+  by workspace. With no Redis, or Redis down, retrieval behaves exactly as before.
+- **Celery on Upstash.** The worker polls the broker every
+  `CELERY_BROKER_POLLING_INTERVAL_SECONDS` (default 30; one `BRPOP` per interval when idle),
+  ignores results and has remote control and events off. See the docstring in
+  `apps/api/app/worker/celery_app.py`. Start the worker with:
+  `celery -A app.worker.celery_app worker --concurrency 1 --without-gossip --without-mingle --without-heartbeat`.
+- **Health.** `GET /healthz` is liveness and touches nothing. `GET /healthz/deep` checks
+  Postgres, Qdrant and Redis, each with a 2 s timeout, and returns
+  `{"status": "ok" | "degraded" | "down", "dependencies": {...}}`. The status is `down`
+  (HTTP 503) only when Postgres is unreachable. The report never includes connection
+  details or error text, and it is reused for 15 s so polling cannot hammer the free tiers.
+- **Keep-alive.** `.github/workflows/keepalive.yml` pings `KEEPALIVE_URL` every 10 minutes
+  so the free Space does not sleep. `KEEPALIVE_URL` is a repository variable (or a secret),
+  for example `https://<user>-<space>.hf.space/healthz`. The job skips with a notice when
+  it is unset. GitHub runs cron jobs on a best-effort basis and disables scheduled
+  workflows in repositories with no activity for 60 days.
+
 Requires Docker. See `docs/superpowers/specs/` for the design.
 
 If host port 5432 is taken by a local Postgres, set `POSTGRES_PORT` (e.g. `POSTGRES_PORT=55432 make up`) and adjust `DATABASE_URL`.
