@@ -29,6 +29,16 @@ in the threadpool; DB work too. Then:
 
 Every saved assistant answer gets a ``RouteLog`` (tier, router score, the model that
 actually served, latency from request start, estimated tokens and cost).
+
+Tracing (``app.telemetry``): inside the request's server span, ``rag.retrieve`` (with the
+retriever's ``rag.rewrite`` and ``rag.rerank`` children), ``rag.route`` and
+``rag.generate``. ``rag.generate`` spans several SSE frames, so it is never made the
+current span across a ``yield`` (an async generator's frames can resume in another
+context, and a context token must be detached where it was attached); it is started
+detached, made current only around creating each provider read (so httpx spans are its
+children), and ended exactly once: when the stream ends, fails (error status) or the
+client disconnects (``rag.outcome = client_disconnected``). Attributes are counts, sizes,
+tier, model and flags, never question or document text.
 """
 
 import asyncio
@@ -47,6 +57,9 @@ import anyio
 from anyio import from_thread
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.concurrency import run_in_threadpool
+from opentelemetry import context as otel_context
+from opentelemetry import trace
+from opentelemetry.trace import Span
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -61,6 +74,7 @@ from app.models import ChatSession, Message, MessageStatus, RouteLog
 from app.ratelimit import limit_chat
 from app.retrieval import Retriever
 from app.routing import Router
+from app.telemetry import mark_error, stage_span, tracer
 from app.vectorstore import Hit
 
 log = logging.getLogger(__name__)
@@ -284,8 +298,15 @@ def _word_chunks(text: str, words: int = CANNED_WORDS_PER_TOKEN) -> list[str]:
     return ["".join(pieces[i : i + words]) for i in range(0, len(pieces), words)]
 
 
-async def _pump(stream: LLMStream, interval: float) -> AsyncGenerator[str | None]:
+async def _pump(
+    stream: LLMStream, interval: float, trace_ctx: otel_context.Context | None = None
+) -> AsyncGenerator[str | None]:
     """Tokens from ``stream``; ``None`` each ``interval`` seconds without one (heartbeat).
+
+    Each read runs in a task created with ``trace_ctx`` current (tasks copy the context
+    they are created in), so spans of the provider's HTTP calls nest under it; the
+    context is attached and detached around the task creation only, never across a
+    ``yield``.
 
     On exit (end, error, cancellation or close) the pending read is cancelled and the
     LLM stream closed, which closes the provider's HTTP response.
@@ -294,7 +315,12 @@ async def _pump(stream: LLMStream, interval: float) -> AsyncGenerator[str | None
     try:
         while True:
             if pending is None:
-                pending = asyncio.ensure_future(stream.__anext__())
+                attached = otel_context.attach(trace_ctx) if trace_ctx is not None else None
+                try:
+                    pending = asyncio.ensure_future(stream.__anext__())
+                finally:
+                    if attached is not None:
+                        otel_context.detach(attached)
             done, _ = await asyncio.wait({pending}, timeout=interval)
             if not done:
                 yield None
@@ -336,6 +362,42 @@ class SSEResponse(StreamingResponse):
             if aclose is not None:
                 with anyio.CancelScope(shield=True):
                     await aclose()
+
+
+class _GenerateSpan:
+    """``rag.generate``: started detached, ended once (see the module docstring)."""
+
+    def __init__(self, tier: str, tokens_in: int) -> None:
+        self.span: Span = tracer.start_span(
+            "rag.generate",
+            attributes={"rag.tier": tier, "rag.tokens_in": tokens_in},
+            record_exception=False,
+            set_status_on_exception=False,
+        )
+        self.context = trace.set_span_in_context(self.span)
+        self._started = time.monotonic()
+        self._ended = False
+
+    def first_token(self, model: str) -> None:
+        self.span.set_attribute("rag.model", model)
+        self.span.set_attribute(
+            "rag.first_token_ms", int((time.monotonic() - self._started) * 1000)
+        )
+
+    def end(
+        self, outcome: str, answer: Answer, *, error: BaseException | str | None = None
+    ) -> None:
+        if self._ended:
+            return
+        self._ended = True
+        span = self.span
+        span.set_attribute("rag.outcome", outcome)
+        span.set_attribute("rag.output.chunks", len(answer.parts))
+        span.set_attribute("rag.output.chars", sum(len(p) for p in answer.parts))
+        span.set_attribute("rag.truncated", outcome == "truncated")
+        if error is not None:
+            mark_error(span, error)
+        span.end()
 
 
 class _Exchange:
@@ -394,10 +456,16 @@ class _Exchange:
         return sse("done", payload)
 
     async def _run(self) -> AsyncGenerator[str]:
+        history = self._turn.history
         try:
-            hits = await run_in_threadpool(
-                self._retriever.retrieve, self._query, self._turn.history, self._workspace
-            )
+            with stage_span("rag.retrieve") as span:
+                span.set_attribute("rag.workspace", self._workspace)
+                span.set_attribute("rag.query.chars", len(self._query))
+                span.set_attribute("rag.history.messages", len(history))
+                hits = await run_in_threadpool(
+                    self._retriever.retrieve, self._query, history, self._workspace
+                )
+                span.set_attribute("rag.hits", len(hits))
         except Exception as exc:
             log.warning("retrieval failed (%s)", type(exc).__name__)
             yield sse("error", {"code": "retrieval_failed"})
@@ -410,14 +478,19 @@ class _Exchange:
 
         sources = answering.select_sources(hits)
         cites = answering.citations(sources)
-        route = await run_in_threadpool(self._router.route, self._query, sources)
-        prompt = answering.build_prompt(self._query, sources, self._turn.history)
+        with stage_span("rag.route") as span:
+            span.set_attribute("rag.sources", len(sources))
+            route = await run_in_threadpool(self._router.route, self._query, sources)
+            span.set_attribute("rag.tier", route.tier)
+            span.set_attribute("rag.router.score", route.score)
+        prompt = answering.build_prompt(self._query, sources, history)
         answer = Answer(
             route.tier, route.score, "", cost.count_message_tokens(prompt), generated=True
         )
         stream = self._client.stream(route.tier, prompt)
+        gen = _GenerateSpan(route.tier, answer.tokens_in)
         try:
-            async with contextlib.aclosing(_pump(stream, HEARTBEAT_SECONDS)) as tokens:
+            async with contextlib.aclosing(_pump(stream, HEARTBEAT_SECONDS, gen.context)) as tokens:
                 async for token in tokens:
                     if token is None:
                         yield HEARTBEAT
@@ -426,23 +499,33 @@ class _Exchange:
                         served = stream.served_by
                         answer.model = served.model if served is not None else "unknown"
                         self._answer = answer
+                        gen.first_token(answer.model)
                         yield sse("route", {"tier": answer.tier, "model": answer.model})
                     answer.parts.append(token)
                     yield sse("token", {"text": token})
-        except AllProvidersDown:
+        except AllProvidersDown as exc:
+            gen.end("all_providers_down", answer, error=exc)
             log.warning("all LLM providers down (tier %s); retrieval-only answer", route.tier)
             degraded = Answer("none", route.score, "retrieval-only")
             text = answering.retrieval_only_answer(sources)
             async for frame in self._canned(degraded, text, cites):
                 yield frame
             return
-        except LLMStreamError:
+        except LLMStreamError as exc:
+            gen.end("llm_stream_interrupted", answer, error=exc)
             log.warning("LLM stream interrupted after %d tokens", len(answer.parts))
             if self._answer is not None:
                 await self._save(answer, "incomplete")
             yield sse("error", {"code": "llm_stream_interrupted"})
             return
+        except (GeneratorExit, asyncio.CancelledError):
+            gen.end("client_disconnected", answer)  # not a failure of ours
+            raise
+        except BaseException as exc:
+            gen.end("error", answer, error=exc)
+            raise
 
+        gen.end("truncated" if stream.truncated else "complete", answer)
         if self._answer is None:  # the client never yields an empty served stream
             self._answer = answer
             yield sse("route", {"tier": answer.tier, "model": answer.model or "unknown"})

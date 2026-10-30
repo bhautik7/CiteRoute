@@ -7,12 +7,20 @@ os.environ["JWT_SECRET"] = "test-secret-test-secret-test-secret"
 os.environ["OWNER_PASSWORD"] = "owner-pass"
 os.environ["CELERY_ALWAYS_EAGER"] = "true"
 os.environ["STORAGE_BACKEND"] = "local"
+# Tracing on without exporting anything (never to a collector, whatever the shell has
+# set): spans are recorded into SPAN_EXPORTER, in memory, below.
+os.environ["OTEL_ENABLED"] = "true"
+os.environ["OTEL_TRACES_EXPORTER"] = "none"
 
 import socket
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from qdrant_client import QdrantClient
 from redis import exceptions as redis_exceptions
 from sqlalchemy import Engine, create_engine
@@ -26,6 +34,20 @@ from app.main import app
 from app.redis_client import RedisGuard
 from app.storage import LocalObjectStore
 from app.vectorstore import VectorStore
+
+# app.main ran setup_telemetry (OTEL_ENABLED above); collect every span in memory.
+SPAN_EXPORTER = InMemorySpanExporter()
+_provider = trace.get_tracer_provider()
+assert isinstance(_provider, TracerProvider), "setup_telemetry did not install the SDK"
+_provider.add_span_processor(SimpleSpanProcessor(SPAN_EXPORTER))
+
+
+@pytest.fixture(autouse=True)
+def span_exporter() -> Generator[InMemorySpanExporter]:
+    """Finished spans of the current test (cleared before and after each test)."""
+    SPAN_EXPORTER.clear()
+    yield SPAN_EXPORTER
+    SPAN_EXPORTER.clear()
 
 
 # Hermetic tests: any attempt to open a network connection (e.g. a tokenizer vocab

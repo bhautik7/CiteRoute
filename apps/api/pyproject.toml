@@ -21,6 +21,19 @@ dependencies = [
   "celery[redis]>=5.4",
   "boto3>=1.35",
   "qdrant-client>=1.12",
+  # OpenTelemetry: the SDK and the contrib instrumentations release in lockstep
+  # (SDK 1.45 <-> contrib 0.66b), so the contrib packages are capped to one minor line.
+  "opentelemetry-api>=1.45,<2",
+  "opentelemetry-sdk>=1.45,<2",
+  "opentelemetry-exporter-otlp-proto-http>=1.45,<2",
+  "opentelemetry-instrumentation-fastapi>=0.66b0,<0.67",
+  "opentelemetry-instrumentation-httpx>=0.66b0,<0.67",
+  "opentelemetry-instrumentation-sqlalchemy>=0.66b0,<0.67",
+  # the SQLAlchemy instrumentation also hooks sqlalchemy.ext.asyncio, which needs
+  # greenlet (optional since SQLAlchemy 2.1); the app itself is sync
+  "greenlet>=3.1",
+  "opentelemetry-instrumentation-redis>=0.66b0,<0.67",
+  "opentelemetry-instrumentation-celery>=0.66b0,<0.67",
 ]
 
 [project.optional-dependencies]

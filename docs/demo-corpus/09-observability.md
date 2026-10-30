@@ -4,7 +4,7 @@ Observability answers the question "how would we know this is broken, and why?" 
 
 ## Traces with OpenTelemetry
 
-OpenTelemetry instruments each chat request as a trace made of spans: query rewriting, hybrid retrieval, reranking, routing, and the LLM call. A slow answer can be broken down to show which stage took the time, for example a reranker timeout followed by the local fallback. The trace id is also written into log lines so that logs and traces for one request can be joined.
+OpenTelemetry instruments each chat request as a trace made of spans: query rewriting, hybrid retrieval, reranking, routing, and the LLM call (named rag.rewrite, rag.retrieve, rag.rerank, rag.route and rag.generate). A slow answer can be broken down to show which stage took the time, for example a reranker timeout followed by the local fallback. Span attributes hold counts, tiers and model names, never the question or document text. The trace context also travels with background jobs: the API adds it to each Celery message's headers, so the worker's span joins the trace of the request that queued it. The trace id is also written into log lines so that logs and traces for one request can be joined.
 
 ## Metrics with Prometheus
 
@@ -35,4 +35,4 @@ Every alert links to a runbook: a short document that explains what the alert me
 
 ## Logs
 
-Logs are structured, with the request id and trace id on every line. Secrets such as API keys and tokens are never logged, and exception text from providers is not forwarded to users.
+Logs are structured JSON, one object per line, and every line written while a request or task is being traced carries its trace id and span id. Secrets such as API keys and tokens are never logged, and exception text from providers is not forwarded to users.
