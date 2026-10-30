@@ -30,6 +30,20 @@ class Settings(BaseSettings):
     max_upload_bytes: int = 25_000_000
     max_fetch_bytes: int = 10_000_000
 
+    # Vector store (local default: the compose Qdrant)
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_api_key: str = ""
+    qdrant_collection: str = "chunks"
+    qdrant_timeout_seconds: int = 30
+
+    # Embeddings (Gemini REST). The collection is created with embedding_dim.
+    gemini_api_key: str = ""
+    embedding_model: str = "gemini-embedding-001"
+    embedding_dim: int = 768
+    embedding_batch_size: int = 100  # Gemini batchEmbedContents max per request
+    embedding_max_retries: int = 5
+    embedding_timeout_seconds: float = 30.0
+
     @property
     def sqlalchemy_url(self) -> str:
         """DATABASE_URL normalised to the psycopg (v3) driver for SQLAlchemy."""

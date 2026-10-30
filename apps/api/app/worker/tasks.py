@@ -1,6 +1,6 @@
-"""Celery ingestion task: stored bytes -> parse -> chunk -> index hook.
+"""Celery ingestion task: stored bytes -> parse -> chunk -> embed -> Qdrant upsert.
 
-Hooks (Task 4 plugs embeddings + Qdrant in here):
+Hooks:
 
 * ``index_chunks(document, chunks)`` — called once per successful parse with the
   ordered chunks. Must be idempotent per ``(document.id, chunk.ord)`` because a
@@ -8,8 +8,9 @@ Hooks (Task 4 plugs embeddings + Qdrant in here):
 * ``delete_chunks(document)`` — called by ``DELETE /documents/{id}`` before the row
   is removed.
 
-Both default to no-ops. Replace them by assigning the module attributes (e.g. at
-worker start-up) or pass ``index=`` to ``run_ingestion``.
+They default to ``embed_and_index`` (Gemini dense + local BM25 sparse -> Qdrant) and
+``delete_document_chunks``. Replace them by assigning the module attributes or pass
+``index=`` to ``run_ingestion``. Embedding/Qdrant errors propagate so the task retries.
 """
 
 import logging
@@ -20,7 +21,7 @@ from celery import Task
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import db, storage
+from app import db, embeddings, sparse, storage, vectorstore
 from app.ingest.chunker import Chunk, chunk
 from app.ingest.parsers import ParseError, parse
 from app.models import Document
@@ -34,16 +35,25 @@ IndexChunks = Callable[[Document, list[Chunk]], None]
 DeleteChunks = Callable[[Document], None]
 
 
-def noop_index_chunks(document: Document, chunks: list[Chunk]) -> None:
-    """Placeholder until Task 4 (embeddings + Qdrant upsert)."""
+def embed_and_index(document: Document, chunks: list[Chunk]) -> None:
+    """Embed chunks and upsert them; idempotent per (document.id, chunk.ord)."""
+    store = vectorstore.get_vector_store()
+    doc_id = str(document.id)
+    if not chunks:
+        store.delete_document(doc_id)  # clear anything a previous attempt left behind
+        return
+    texts = [c.text for c in chunks]
+    dense = embeddings.get_embedder().embed_documents(texts)
+    sparse_vecs = [sparse.encode(t) for t in texts]
+    store.upsert(document.workspace, doc_id, chunks, dense, sparse_vecs, title=document.title)
 
 
-def noop_delete_chunks(document: Document) -> None:
-    """Placeholder until Task 4 (Qdrant delete by document id)."""
+def delete_document_chunks(document: Document) -> None:
+    vectorstore.get_vector_store().delete_document(str(document.id))
 
 
-index_chunks: IndexChunks = noop_index_chunks
-delete_chunks: DeleteChunks = noop_delete_chunks
+index_chunks: IndexChunks = embed_and_index
+delete_chunks: DeleteChunks = delete_document_chunks
 
 
 def backoff_seconds(retries: int) -> int:
@@ -105,6 +115,10 @@ def run_ingestion(document_id: str, *, index: IndexChunks | None = None) -> None
             session.commit()
             return
 
+        # commit the parsed title now so the indexed payload carries it
+        doc.title = parsed.title
+        session.commit()
+
         chunks = chunk(parsed)
         if not _still_exists(session, doc_uuid):
             logger.info("document %s deleted before indexing; skipping", document_id)
@@ -117,7 +131,6 @@ def run_ingestion(document_id: str, *, index: IndexChunks | None = None) -> None
             delete_chunks(doc)
             return
 
-        doc.title = parsed.title
         doc.status = "ready"
         doc.error = None
         session.commit()

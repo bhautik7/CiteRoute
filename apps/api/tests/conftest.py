@@ -13,14 +13,17 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from qdrant_client import QdrantClient
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import db, storage
+from app import db, embeddings, storage, vectorstore
 from app.db import Base, get_db
+from app.embeddings import FakeEmbedder
 from app.main import app
 from app.storage import LocalObjectStore
+from app.vectorstore import VectorStore
 
 
 # Hermetic tests: any attempt to open a network connection (e.g. a tokenizer vocab
@@ -63,6 +66,24 @@ def engine(monkeypatch: pytest.MonkeyPatch) -> Generator[Engine]:
 def object_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LocalObjectStore:
     store = LocalObjectStore(tmp_path / "objects")
     monkeypatch.setattr(storage, "get_object_store", lambda: store)
+    return store
+
+
+TEST_EMBEDDING_DIM = 32
+
+
+@pytest.fixture(autouse=True)
+def fake_embedder(monkeypatch: pytest.MonkeyPatch) -> FakeEmbedder:
+    fake = FakeEmbedder(dim=TEST_EMBEDDING_DIM)
+    monkeypatch.setattr(embeddings, "get_embedder", lambda: fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def vector_store(monkeypatch: pytest.MonkeyPatch) -> VectorStore:
+    """Every test gets a fresh in-memory Qdrant behind the real index hooks."""
+    store = VectorStore(QdrantClient(":memory:"), collection="chunks", dim=TEST_EMBEDDING_DIM)
+    monkeypatch.setattr(vectorstore, "get_vector_store", lambda: store)
     return store
 
 
