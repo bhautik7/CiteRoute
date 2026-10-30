@@ -14,6 +14,22 @@ class Settings(BaseSettings):
     jwt_secret: str = ""
     token_ttl_minutes: int = 60 * 24
 
+    # Celery / Redis
+    redis_url: str = "redis://localhost:6379/0"
+    celery_always_eager: bool = False
+
+    # Raw object storage: "local" (directory) or "r2" (S3-compatible via boto3)
+    storage_backend: str = "local"
+    local_storage_dir: str = "./data/objects"
+    r2_endpoint: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+    r2_bucket: str = ""
+
+    # Ingestion limits
+    max_upload_bytes: int = 25_000_000
+    max_fetch_bytes: int = 10_000_000
+
     @property
     def sqlalchemy_url(self) -> str:
         """DATABASE_URL normalised to the psycopg (v3) driver for SQLAlchemy."""

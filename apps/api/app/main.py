@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.config import get_settings
-from app.routers import auth, health
+from app.routers import auth, documents, health
 
 
 @asynccontextmanager
@@ -16,3 +16,4 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="DocAIRAG API", lifespan=lifespan)
 app.include_router(health.router)
 app.include_router(auth.router)
+app.include_router(documents.router)

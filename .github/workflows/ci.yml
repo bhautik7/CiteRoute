@@ -36,7 +36,13 @@ jobs:
           cache: pip
           cache-dependency-path: apps/api/pyproject.toml
       - run: pip install -e ".[dev]"
+      # Cache the tokenizer vocab before the (network-blocked) test run.
+      - run: python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
+        env:
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken-cache
       - run: pytest
+        env:
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken-cache
 
   docker-build:
     runs-on: ubuntu-latest

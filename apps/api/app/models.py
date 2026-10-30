@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Literal
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -16,6 +16,10 @@ def _now() -> datetime:
 
 class Document(Base):
     __tablename__ = "documents"
+    # Dedupe: one document per (workspace, sha256 of the raw bytes).
+    __table_args__ = (
+        Index("uq_documents_workspace_content_hash", "workspace", "content_hash", unique=True),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     workspace: Mapped[str] = mapped_column(String(32), index=True)
@@ -23,6 +27,7 @@ class Document(Base):
     source_type: Mapped[str] = mapped_column(String(32))
     source_uri: Mapped[str | None] = mapped_column(Text, default=None)
     content_hash: Mapped[str] = mapped_column(String(128), index=True)
+    storage_key: Mapped[str | None] = mapped_column(String(256), default=None)
     status: Mapped[DocumentStatus] = mapped_column(String(16), default="pending")
     error: Mapped[str | None] = mapped_column(Text, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
