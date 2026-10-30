@@ -1,3 +1,6 @@
+import base64
+import json
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 import jwt
@@ -17,7 +20,7 @@ def _probe_client() -> TestClient:
 
     @router.get("/whoami")
     def whoami(p: Annotated[Principal, Depends(get_principal)]) -> dict[str, str]:
-        return {"role": p.role, "workspace": p.workspace}
+        return {"role": p.role, "workspace": p.workspace, "subject": p.subject}
 
     @router.get("/owner-only")
     def owner_only(p: Annotated[Principal, Depends(require_owner)]) -> dict[str, str]:
@@ -46,14 +49,44 @@ def test_login_owner_returns_owner_token(client: TestClient) -> None:
     assert _probe_client().get("/whoami", headers=_bearer(r.json()["token"])).json() == {
         "role": "owner",
         "workspace": "owner",
+        "subject": "owner",
     }
+    assert claims["sub"] == "owner"
 
 
 def test_demo_token_has_demo_workspace(client: TestClient) -> None:
     token = client.post("/auth/demo").json()["token"]
     assert _decode(token)["role"] == "demo"
     r = _probe_client().get("/whoami", headers=_bearer(token))
-    assert r.json() == {"role": "demo", "workspace": "demo"}
+    sub = _decode(token)["sub"]
+    assert r.json() == {"role": "demo", "workspace": "demo", "subject": sub}
+
+
+def test_demo_tokens_get_distinct_random_subjects(client: TestClient) -> None:
+    subs = {_decode(client.post("/auth/demo").json()["token"])["sub"] for _ in range(5)}
+    assert len(subs) == 5
+    for sub in subs:
+        assert isinstance(sub, str) and len(sub) == 32 and sub != "owner"
+        int(sub, 16)  # uuid4 hex
+
+
+def test_demo_token_without_sub_rejected_401() -> None:
+    exp = datetime.now(UTC) + timedelta(minutes=5)
+    legacy = jwt.encode({"role": "demo", "exp": exp}, get_settings().jwt_secret, "HS256")
+    assert _probe_client().get("/whoami", headers=_bearer(legacy)).status_code == 401
+
+
+def test_tampered_sub_fails_signature(client: TestClient) -> None:
+    token = client.post("/auth/demo").json()["token"]
+    header, payload, signature = token.split(".")
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    claims["sub"] = "owner"
+    forged = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+    probe = _probe_client()
+    assert (
+        probe.get("/whoami", headers=_bearer(f"{header}.{forged}.{signature}")).status_code == 401
+    )
+    assert probe.get("/whoami", headers=_bearer(token)).status_code == 200
 
 
 def test_require_owner_rejects_demo_403(client: TestClient) -> None:

@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import uuid
@@ -120,18 +121,26 @@ class Chat:
     retriever: FakeRetriever
     router: SpyRouter
 
-    def post(self, message: str, role: str = "owner", session_id: str | None = None) -> Any:
+    def post(
+        self, message: str, role: str = "owner", session_id: str | None = None, visitor: str = "a"
+    ) -> Any:
         body: dict[str, Any] = {"message": message}
         if session_id is not None:
             body["session_id"] = session_id
-        return self.client.post("/chat/stream", json=body, headers=_auth(role))
+        return self.client.post("/chat/stream", json=body, headers=_auth(role, visitor))
 
     def db(self) -> Session:
         return Session(self.engine)
 
 
-def _auth(role: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {create_token(role)}"}  # type: ignore[arg-type]
+@functools.cache
+def _token(role: str, visitor: str = "a") -> str:
+    """One token per (role, visitor); every demo token has its own random subject."""
+    return create_token(role)  # type: ignore[arg-type]
+
+
+def _auth(role: str, visitor: str = "a") -> dict[str, str]:
+    return {"Authorization": f"Bearer {_token(role, visitor)}"}
 
 
 @pytest.fixture
@@ -342,6 +351,57 @@ def test_session_in_other_workspace_is_404(chat_env: Chat) -> None:
             s.scalars(select(Message).where(Message.session_id == uuid.UUID(owner_sid))).all()
         )
     assert count == 2
+
+
+def _sid(r: Any) -> str:
+    sid: str = parse_sse(r.text)[-1][1]["session_id"]
+    return sid
+
+
+def test_demo_visitors_cannot_see_each_others_sessions(chat_env: Chat) -> None:
+    sid_a = _sid(chat_env.post("visitor a asks", role="demo", visitor="a"))
+    sid_b = _sid(chat_env.post("visitor b asks", role="demo", visitor="b"))
+    for me, mine, theirs in (("a", sid_a, sid_b), ("b", sid_b, sid_a)):
+        listed = chat_env.client.get("/chat/sessions", headers=_auth("demo", me)).json()
+        assert [s["id"] for s in listed] == [mine]
+        url = f"/chat/sessions/{theirs}"
+        assert chat_env.client.get(url, headers=_auth("demo", me)).status_code == 404
+        assert chat_env.client.get(f"/chat/sessions/{mine}", headers=_auth("demo", me)).is_success
+        r = chat_env.post("let me continue", role="demo", session_id=theirs, visitor=me)
+        assert r.status_code == 404
+    with chat_env.db() as s:
+        assert len(s.scalars(select(Message)).all()) == 4  # nothing written by the 404s
+        subjects = {c.owner_subject for c in s.scalars(select(ChatSession))}
+    assert len(subjects) == 2 and "owner" not in subjects
+
+
+def test_owner_and_demo_cannot_see_each_others_sessions(chat_env: Chat) -> None:
+    owner_sid = _sid(chat_env.post("owner asks"))
+    demo_sid = _sid(chat_env.post("demo asks", role="demo"))
+    owner_list = chat_env.client.get("/chat/sessions", headers=_auth("owner")).json()
+    demo_list = chat_env.client.get("/chat/sessions", headers=_auth("demo")).json()
+    assert [s["id"] for s in owner_list] == [owner_sid]
+    assert [s["id"] for s in demo_list] == [demo_sid]
+    url = f"/chat/sessions/{demo_sid}"
+    assert chat_env.client.get(url, headers=_auth("owner")).status_code == 404
+    assert chat_env.post("hijack", session_id=demo_sid).status_code == 404
+    # a second owner login (new token) is the same subject and sees the owner's sessions
+    fresh_owner = {"Authorization": f"Bearer {create_token('owner')}"}
+    assert [s["id"] for s in chat_env.client.get("/chat/sessions", headers=fresh_owner).json()] == [
+        owner_sid
+    ]
+
+
+def test_citations_persisted_and_returned(chat_env: Chat) -> None:
+    events = parse_sse(chat_env.post("What is the capital of France?").text)
+    streamed = events[-2][1]
+    detail = chat_env.client.get(
+        f"/chat/sessions/{events[-1][1]['session_id']}", headers=_auth("owner")
+    ).json()
+    user, assistant = detail["messages"]
+    assert user["citations"] is None
+    assert assistant["citations"] == streamed
+    assert [c["chunk_id"] for c in assistant["citations"]] == ["owner-chunk-1", "owner-chunk-2"]
 
 
 def test_chat_requires_auth(chat_env: Chat) -> None:

@@ -39,6 +39,8 @@ class ChatSession(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     workspace: Mapped[str] = mapped_column(String(32), index=True)
+    # Principal.subject: "owner", or a demo visitor's random id (sessions are per visitor)
+    owner_subject: Mapped[str] = mapped_column(String(64), index=True, server_default="owner")
     title: Mapped[str | None] = mapped_column(String(512), default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
@@ -56,6 +58,8 @@ class Message(Base):
     status: Mapped[MessageStatus] = mapped_column(
         String(16), default="complete", server_default="complete"
     )
+    # assistant answers: JSON list of the citation payloads streamed with the answer
+    citations: Mapped[str | None] = mapped_column(Text, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 

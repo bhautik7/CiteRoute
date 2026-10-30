@@ -10,7 +10,10 @@ Event stream (``event: <name>`` + one ``data: <json>`` line + blank line):
 * While waiting for the model, a ``: keep-alive`` comment is sent every
   ``HEARTBEAT_SECONDS`` so proxies keep the connection open.
 
-Flow: the user message is committed (new or workspace-owned session) before the response
+Sessions belong to a workspace and a subject (``Principal.subject``: "owner" or a demo
+visitor's random id); another subject's session is a 404 like a missing one.
+
+Flow: the user message is committed (new or own session) before the response
 starts. Retrieval (incl. the history-aware query rewrite) and routing are blocking and run
 in the threadpool; DB work too. Then:
 
@@ -156,7 +159,13 @@ class MessageOut(BaseModel):
     role: str
     content: str
     status: str
+    citations: list[dict[str, Any]] | None = None
     created_at: datetime
+
+    @field_validator("citations", mode="before")
+    @classmethod
+    def _parse_citations(cls, value: Any) -> Any:
+        return json.loads(value) if isinstance(value, str) else value
 
 
 class SessionDetail(SessionOut):
@@ -184,26 +193,38 @@ class Answer:
     tokens_in: int = 0
     generated: bool = False  # produced by an LLM: tokens and cost are logged
     parts: list[str] = field(default_factory=list)
+    citations: list[dict[str, Any]] | None = None  # persisted once they have been sent
 
     @property
     def text(self) -> str:
         return "".join(self.parts)
 
 
-def _start_turn(workspace: str, session_id: uuid.UUID | None, text: str) -> Turn:
+def _owned_session(s: Session, principal: Principal, session_id: uuid.UUID) -> ChatSession:
+    """The session if this principal (workspace and subject) owns it; else SessionNotFound."""
+    found = s.get(ChatSession, session_id)
+    if (
+        found is None
+        or found.workspace != principal.workspace
+        or found.owner_subject != principal.subject
+    ):
+        raise SessionNotFound
+    return found
+
+
+def _start_turn(principal: Principal, session_id: uuid.UUID | None, text: str) -> Turn:
     with db.new_session() as s:
         history: list[Message] = []
         if session_id is None:
             chat_session = ChatSession(
-                workspace=workspace, title=answering.snippet(text, TITLE_CHARS)
+                workspace=principal.workspace,
+                owner_subject=principal.subject,
+                title=answering.snippet(text, TITLE_CHARS),
             )
             s.add(chat_session)
             s.flush()
         else:
-            found = s.get(ChatSession, session_id)
-            if found is None or found.workspace != workspace:
-                raise SessionNotFound
-            chat_session = found
+            chat_session = _owned_session(s, principal, session_id)
             recent = s.scalars(
                 select(Message)
                 .where(Message.session_id == chat_session.id)
@@ -224,7 +245,13 @@ def _save_answer(
     tokens_out = cost.count_tokens(content) if answer.generated else 0
     est = cost.estimate(answer.model, tokens_in, tokens_out) if answer.generated else 0.0
     with db.new_session() as s:
-        msg = Message(session_id=session_id, role="assistant", content=content, status=msg_status)
+        msg = Message(
+            session_id=session_id,
+            role="assistant",
+            content=content,
+            status=msg_status,
+            citations=None if answer.citations is None else json.dumps(answer.citations),
+        )
         s.add(msg)
         s.flush()
         s.add(
@@ -419,6 +446,7 @@ class _Exchange:
             self._answer = answer
             yield sse("route", {"tier": answer.tier, "model": answer.model or "unknown"})
         yield sse("citations", cites)
+        answer.citations = cites
         message_id = await self._save(answer, "truncated" if stream.truncated else "complete")
         yield self._done(message_id, truncated=stream.truncated)
 
@@ -431,7 +459,8 @@ class _Exchange:
         for piece in _word_chunks(text):
             answer.parts.append(piece)
             yield sse("token", {"text": piece})
-        yield sse("citations", list(cites))
+        answer.citations = list(cites)
+        yield sse("citations", answer.citations)
         message_id = await self._save(answer, "complete")
         yield self._done(message_id)
 
@@ -452,9 +481,7 @@ async def chat_stream(
     client: Annotated[LLMClient, Depends(get_chat_llm)],
 ) -> SSEResponse:
     try:
-        turn = await run_in_threadpool(
-            _start_turn, principal.workspace, body.session_id, body.message
-        )
+        turn = await run_in_threadpool(_start_turn, principal, body.session_id, body.message)
     except SessionNotFound:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Chat session not found") from None
     exchange = _Exchange(turn, body.message, principal.workspace, retriever, chat_router, client)
@@ -469,7 +496,10 @@ def list_sessions(
 ) -> list[ChatSession]:
     stmt = (
         select(ChatSession)
-        .where(ChatSession.workspace == principal.workspace)
+        .where(
+            ChatSession.workspace == principal.workspace,
+            ChatSession.owner_subject == principal.subject,
+        )
         .order_by(ChatSession.created_at.desc())
         .limit(SESSION_LIST_LIMIT)
     )
@@ -482,9 +512,10 @@ def get_session(
     principal: Annotated[Principal, Depends(get_principal)],
     session: Annotated[Session, Depends(get_db)],
 ) -> SessionDetail:
-    chat_session = session.get(ChatSession, session_id)
-    if chat_session is None or chat_session.workspace != principal.workspace:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Chat session not found")
+    try:
+        chat_session = _owned_session(session, principal, session_id)
+    except SessionNotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Chat session not found") from None
     messages = session.scalars(
         select(Message).where(Message.session_id == session_id).order_by(Message.created_at)
     ).all()
