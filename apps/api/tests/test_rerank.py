@@ -1,0 +1,157 @@
+import httpx
+import pytest
+
+from app.rerank import Reranker, lexical_scorer
+from app.vectorstore import Hit
+
+KEY = "cohere-secret-key-123"
+
+
+def _hit(i: int, text: str) -> Hit:
+    return Hit(chunk_id=f"c{i}", doc_id="d", text=text, heading_path=[], score=0.0, ord=i)
+
+
+HITS = [_hit(0, "apples"), _hit(1, "bananas"), _hit(2, "cherries")]
+
+
+def _no_local(query: str, texts: list[str]) -> list[float]:
+    raise RuntimeError("local model unavailable")
+
+
+def _cohere_ok(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "results": [
+                {"index": 2, "relevance_score": 0.9},
+                {"index": 0, "relevance_score": 0.5},
+                {"index": 1, "relevance_score": 0.1},
+            ]
+        },
+    )
+
+
+def _reranker(handler=None, **kwargs):  # type: ignore[no-untyped-def]
+    client = httpx.Client(transport=httpx.MockTransport(handler)) if handler else None
+    kwargs.setdefault("api_key", "")
+    return Reranker(client=client, sleep=lambda s: None, **kwargs)
+
+
+def test_rerank_orders_by_relevance_fake_scorer() -> None:
+    scores = {"apples": 0.2, "bananas": 0.9, "cherries": 0.5}
+    r = _reranker(local_scorer=lambda q, texts: [scores[t] for t in texts])
+    out = r.rerank("q", HITS, top_k=2)
+    assert [h.text for h in out] == ["bananas", "cherries"]
+    assert [h.score for h in out] == [0.9, 0.5]  # reranker score replaces Hit.score
+    assert r.last_used == "local"
+
+
+def test_rerank_uses_cohere_and_hides_key_from_url() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return _cohere_ok(request)
+
+    r = _reranker(handler, api_key=KEY, local_scorer=_no_local)
+    out = r.rerank("q", HITS, top_k=2)
+    assert [h.chunk_id for h in out] == ["c2", "c0"]
+    assert r.last_used == "cohere"
+    assert seen[0].headers["authorization"] == f"Bearer {KEY}"
+    assert KEY not in str(seen[0].url)
+
+
+def test_rerank_falls_back_when_cohere_errors() -> None:
+    r = _reranker(
+        lambda req: httpx.Response(500),
+        api_key=KEY,
+        local_scorer=lambda q, texts: [float(len(t)) for t in texts],
+    )
+    out = r.rerank("q", HITS)
+    assert r.last_used == "local"
+    assert out[0].text == "cherries"
+
+
+def test_cohere_retries_once_on_429() -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(429) if len(calls) == 1 else _cohere_ok(request)
+
+    r = _reranker(handler, api_key=KEY, local_scorer=_no_local)
+    r.rerank("q", HITS)
+    assert len(calls) == 2
+    assert r.last_used == "cohere"
+
+
+def test_cohere_retries_at_most_once() -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(503)
+
+    r = _reranker(handler, api_key=KEY, local_scorer=lambda q, t: [1.0] * len(t))
+    r.rerank("q", HITS)
+    assert len(calls) == 2
+
+
+def test_cohere_timeout_falls_back() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    r = _reranker(handler, api_key=KEY, local_scorer=lambda q, t: [1.0] * len(t))
+    assert len(r.rerank("q", HITS)) == 3
+    assert r.last_used == "local"
+
+
+def test_missing_key_skips_cohere() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("cohere must not be called without a key")
+
+    r = _reranker(handler, api_key="", local_scorer=lambda q, t: [1.0] * len(t))
+    r.rerank("q", HITS)
+    assert r.last_used == "local"
+
+
+def test_cohere_key_never_in_exception_text(caplog: pytest.LogCaptureFixture) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"boom {request.headers['authorization']}", request=request)
+
+    r = _reranker(handler, api_key=KEY, local_scorer=lambda q, t: [1.0] * len(t))
+    with caplog.at_level("DEBUG"):
+        r.rerank("q", HITS)
+    assert KEY not in caplog.text
+    with pytest.raises(Exception) as info:
+        r._cohere("q", HITS, 3)
+    assert KEY not in str(info.value)
+
+
+def test_fall_through_ends_in_lexical() -> None:
+    hits = [_hit(0, "bananas are yellow"), _hit(1, "the quarterly revenue report")]
+    r = _reranker(lambda req: httpx.Response(500), api_key=KEY, local_scorer=_no_local)
+    out = r.rerank("quarterly revenue", hits)
+    assert r.last_used == "lexical"
+    assert out[0].chunk_id == "c1"
+
+
+def test_absolute_last_resort_returns_original_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    def bad(query: str, texts: list[str]) -> list[float]:
+        raise RuntimeError("nope")
+
+    monkeypatch.setattr("app.rerank.lexical_scorer", bad)
+    r = _reranker(local_scorer=_no_local)
+    out = r.rerank("q", HITS, top_k=2)
+    assert [h.chunk_id for h in out] == ["c0", "c1"]
+    assert r.last_used == "original"
+
+
+def test_lexical_scorer_prefers_overlap() -> None:
+    s = lexical_scorer("red apple pie", ["red apple pie recipe", "blue car"])
+    assert s[0] > s[1]
+
+
+def test_rerank_empty_hits_makes_no_calls() -> None:
+    r = _reranker(lambda req: pytest.fail("called"), api_key=KEY, local_scorer=_no_local)
+    assert r.rerank("q", []) == []

@@ -44,6 +44,17 @@ class Settings(BaseSettings):
     embedding_max_retries: int = 5
     embedding_timeout_seconds: float = 30.0
 
+    # Retrieval: hybrid candidates -> rerank -> top_k
+    retrieval_candidates: int = 30
+    retrieval_top_k: int = 6
+
+    # Reranking: Cohere REST primary; local fastembed cross-encoder, then lexical, as fallbacks
+    cohere_api_key: str = ""
+    cohere_rerank_model: str = "rerank-v3.5"
+    cohere_rerank_url: str = "https://api.cohere.com/v2/rerank"
+    rerank_timeout_seconds: float = 10.0
+    local_rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+
     @property
     def sqlalchemy_url(self) -> str:
         """DATABASE_URL normalised to the psycopg (v3) driver for SQLAlchemy."""
