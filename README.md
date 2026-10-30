@@ -6,7 +6,8 @@ Document Q&A with retrieval-augmented generation.
 
 - `apps/api` - FastAPI backend (Python 3.12)
 - `apps/web` - Next.js frontend (TypeScript, Tailwind)
-- `infra` - local docker compose (Qdrant, Redis, Postgres)
+- `infra` - local docker compose (Qdrant, Redis, Postgres; observability stack behind the `obs` profile), Prometheus/Grafana/OTel configs, alert rules and dashboards
+- `docs` - SLOs (`slos.md`), runbooks (`runbooks/`), postmortem template and incidents
 
 ## Development
 
@@ -150,8 +151,8 @@ environment, not by the settings loader, so export them (for example
   trace. Web (`docairag-web`): `apps/web/instrumentation.ts` registers `@vercel/otel` for
   server-side spans with the same variables, and loads nothing when they are unset.
 - **Exporting.** OTLP over HTTP/protobuf, configured by the standard variables. A local
-  collector (for example the Grafana Alloy or OpenTelemetry Collector container, which the
-  local stack does not include yet) listens on port 4318:
+  collector listens on port 4318 (the OpenTelemetry Collector of the local observability
+  stack, `make up-obs`; see "Dashboards, SLOs and alerts" below):
 
   ```bash
   OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
@@ -263,6 +264,105 @@ text, document, session or workspace ids, user subjects, client IPs or error mes
 
   For local development, scrape `http://localhost:8000/metrics` from the same machine
   (no token needed while `APP_ENV=dev`).
+
+### Dashboards, SLOs and alerts
+
+Everything is code under `infra/` and `docs/`:
+
+- `infra/grafana/dashboards/*.json`: **Overview** (SLOs and error budgets, RED, health,
+  API process), **RAG pipeline** (per-stage p50/p95 and heatmaps, time to first token by
+  tier, degraded answers, cache hit ratio, recent `rag.generate` traces), **Routing and
+  cost** (tier split, estimated cost against an all-strong baseline, tokens, LLM errors,
+  fallbacks, circuit state) and **Ingestion** (queue depth, runs, duration, failures).
+  The datasources are dashboard variables, so the same JSON works on the local stack
+  and on Grafana Cloud.
+- `infra/grafana/alerts.yaml`: SLO recording rules, multi-window burn-rate alerts and
+  symptom alerts, in Prometheus rule format. `alerts.test.yaml` holds the promtool unit
+  tests for them.
+- `docs/slos.md`: the three SLOs (availability 99%, 95% of answers within 5 s to the
+  first token, ingest success 99%), their PromQL, error budgets and the burn-rate math.
+  `docs/runbooks/<alert>.md` has one runbook per alert. `docs/postmortem-template.md`
+  and `docs/incidents/README.md` cover severity levels SEV1-3.
+- `infra/validate.sh` (CI job `infra-validate`; locally `make validate-infra`) checks the
+  following: every alert has a severity, a summary and a runbook that exists and has all
+  sections; the dashboards are valid JSON; the YAML parses; every metric and label used
+  in PromQL exists in `apps/api/app/metrics.py`. It also runs `promtool check` and the
+  rule unit tests.
+
+**Local stack.** `make up-obs` starts the data services plus an OpenTelemetry Collector,
+Prometheus, Alertmanager, Tempo, Loki and Grafana. `make down-obs` stops only the
+observability containers. Ports bind to 127.0.0.1 and can be changed with environment
+variables when they are taken:
+
+| Service | URL (default) | Variable |
+| --- | --- | --- |
+| Grafana (anonymous viewer; admin / `GRAFANA_ADMIN_PASSWORD`, default `admin`) | http://localhost:3300 | `GRAFANA_PORT` |
+| Prometheus | http://localhost:9190 | `PROMETHEUS_PORT` |
+| Alertmanager | http://localhost:9193 | `ALERTMANAGER_PORT` |
+| OTLP HTTP / gRPC (collector) | localhost:4318 / 4317 | `OTLP_HTTP_PORT` / `OTLP_GRPC_PORT` |
+| Tempo / Loki APIs | localhost:3200 / 3100 | `TEMPO_PORT` / `LOKI_PORT` |
+
+Then run the API on the host (port 8000) with tracing and a metrics token:
+
+```bash
+# in .env (make up-obs loads it, so Prometheus gets the same token):
+METRICS_TOKEN=<openssl rand -hex 32>
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+# then
+set -a; . ./.env; set +a; (cd apps/api && uvicorn app.main:app --port 8000)
+```
+
+Prometheus scrapes `host.docker.internal:8000/metrics` as job `docairag`, sending the
+token from a compose secret (`METRICS_TOKEN` when `make up-obs` runs; restart the stack
+after changing it). Traces go through the collector to Tempo. In Grafana > Explore >
+Tempo, search `{ name =~ "rag.*" }`. Grafana provisions the Prometheus, Tempo, Loki and
+Alertmanager datasources and the four dashboards (folder "DocAIRAG"). Prometheus
+evaluates the rules and sends alerts to the local Alertmanager, whose receivers drop
+notifications (see `infra/alertmanager.yml` to add Discord). Fired alerts show in
+Grafana > Alerting. Loki receives OTLP logs only. The API and worker log JSON to stderr,
+so locally their logs stay in the terminal unless you ship them. Worker (ingest) metrics
+appear only when the API and the worker share `PROMETHEUS_MULTIPROC_DIR` (see above).
+
+**Grafana Cloud (free tier).** The free stack has the same pieces: hosted Prometheus
+(Mimir), Tempo, Loki and Grafana.
+
+1. *Traces:* point `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_HEADERS` at the
+   stack's OTLP gateway (see "Observability" above).
+2. *Metrics:* scrape the Space's `/metrics` with the bearer token, using job name
+   `docairag` (the alerts select `job="docairag"`). Either add a Metrics Endpoint
+   integration in Grafana Cloud (a hosted scraper, nothing to run), or run Grafana Alloy
+   with `remote_write`:
+
+   ```alloy
+   prometheus.scrape "docairag" {
+     job_name        = "docairag"
+     targets         = [{"__address__" = "<user>-<space>.hf.space"}]
+     scheme          = "https"
+     scrape_interval = "60s"
+     bearer_token    = sys.env("METRICS_TOKEN")
+     forward_to      = [prometheus.remote_write.cloud.receiver]
+   }
+   prometheus.remote_write "cloud" {
+     endpoint {
+       url = "https://prometheus-<zone>.grafana.net/api/prom/push"
+       basic_auth {
+         username = "<metrics instance id>"
+         password = sys.env("GRAFANA_CLOUD_TOKEN") // access policy token, metrics:write
+       }
+     }
+   }
+   ```
+3. *Rules and alerts:* load the rule file into the stack's ruler with
+   [mimirtool](https://grafana.com/docs/mimir/latest/manage/tools/mimirtool/), using a
+   token with the `rules:write` scope:
+   `mimirtool rules load --address=https://prometheus-<zone>.grafana.net --id=<metrics instance id> --key=$GRAFANA_CLOUD_TOKEN infra/grafana/alerts.yaml`.
+   Then add the contact points (Discord webhook, email) and a notification policy routing
+   `severity=page` and `severity=ticket` as described in `docs/slos.md` "Alert routing".
+4. *Dashboards:* Dashboards > New > Import each JSON file, then pick the stack's
+   Prometheus and Tempo datasources in the variables.
+
+The Alloy snippet and the Grafana Cloud steps follow Grafana's documented interfaces but
+have not been run against a live stack from this repository.
 
 Requires Docker. See `docs/superpowers/specs/` for the design.
 

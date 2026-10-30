@@ -1,0 +1,46 @@
+# OpenTelemetry Collector for the `obs` compose profile.
+#
+# The API, the worker and the web server export OTLP/HTTP to localhost:4318 (see README
+# "Observability"). Traces go to Tempo; OTLP logs, if any service sends them, go to Loki's
+# native OTLP endpoint. Metrics are not taken over OTLP: Prometheus scrapes /metrics.
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+    spike_limit_mib: 64
+  batch:
+    timeout: 5s
+
+exporters:
+  otlp_http/tempo:
+    endpoint: http://tempo:4318
+  otlp_http/loki:
+    endpoint: http://loki:3100/otlp
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/tempo]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/loki]
+  telemetry:
+    logs:
+      level: warn

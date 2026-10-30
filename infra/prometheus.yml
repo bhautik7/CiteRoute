@@ -1,0 +1,31 @@
+# Local Prometheus for the `obs` compose profile (make up-obs).
+#
+# Scrapes the API's /metrics on the host. In the single-container deployment the API's
+# /metrics also carries the Celery worker's metrics (PROMETHEUS_MULTIPROC_DIR); locally,
+# worker metrics (ingest_*) only appear when the API and the worker share that directory.
+# The rule file holds the SLO recording rules and every alert (grafana/alerts.yaml).
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/rules/*.yaml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # The job name is part of the contract: alerts select job="docairag" and the dashboards
+  # default to it. Keep it when scraping from Grafana Cloud (Metrics Endpoint / Alloy).
+  - job_name: docairag
+    metrics_path: /metrics
+    scheme: http
+    authorization:
+      type: Bearer
+      # compose secret from the METRICS_TOKEN environment variable
+      credentials_file: /run/secrets/metrics_token
+    static_configs:
+      - targets: ["host.docker.internal:8000"]

@@ -4,13 +4,31 @@ API_IMAGE := docairag-api-dev
 API_RUN := docker run --rm -v $(CURDIR)/apps/api:/app -w /app \
 	-v $(CURDIR)/docs/demo-corpus:/demo-corpus:ro -e DEMO_CORPUS_DIR=/demo-corpus $(API_IMAGE)
 
-.PHONY: up down api-image test lint eval seed-demo
+.PHONY: up down up-obs down-obs validate-infra api-image test lint eval seed-demo
 
 up:
 	$(COMPOSE) up -d
 
 down:
-	$(COMPOSE) down
+	$(COMPOSE) --profile obs down
+
+# Local observability stack (OTel Collector, Prometheus, Alertmanager, Tempo, Loki,
+# Grafana; compose profile `obs`) next to the data services. Loads the repo-root .env so
+# Prometheus gets METRICS_TOKEN; ports are configurable (GRAFANA_PORT etc., README).
+OBS_SERVICES := otel-collector prometheus alertmanager tempo loki grafana
+up-obs:
+	set -a; [ ! -f .env ] || . ./.env; set +a; $(COMPOSE) --profile obs up -d
+
+# Stops and removes only the observability containers (data services keep running).
+down-obs:
+	$(COMPOSE) --profile obs rm --stop --force $(OBS_SERVICES)
+
+# Checks dashboards, alerts, runbooks and metric names (infra/validate.py, in the dev image
+# for PyYAML), then promtool config/rules checks and rule unit tests via Docker.
+# CI runs the same as the infra-validate job.
+validate-infra: api-image
+	docker run --rm -v $(CURDIR):/repo:ro -w /repo $(API_IMAGE) python infra/validate.py
+	STATIC=0 PROMTOOL=docker infra/validate.sh
 
 api-image:
 	docker build -q -t $(API_IMAGE) -f apps/api/Dockerfile.dev apps/api
