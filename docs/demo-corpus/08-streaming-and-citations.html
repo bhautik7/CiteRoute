@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Streaming Answers and Citations</title>
+</head>
+<body>
+  <h1>Streaming Answers and Citations</h1>
+  <p>
+    Answers are streamed so that the user sees text within a second or two instead of waiting for
+    the whole response. DocAIRAG uses Server-Sent Events (SSE) over a normal HTTP POST to
+    <code>/chat/stream</code>.
+  </p>
+
+  <h2>The event sequence</h2>
+  <p>Each event is a line <code>event: name</code>, one <code>data:</code> line of JSON, and a blank line. A successful answer produces:</p>
+  <ol>
+    <li><code>route</code> - the chosen tier and model, sent before the first token.</li>
+    <li><code>token</code> - one event per text fragment, repeated many times.</li>
+    <li><code>citations</code> - the list of sources the model was given, each with a document id, title, chunk id, heading path and a short snippet.</li>
+    <li><code>done</code> - the saved message id and the chat session id, plus a <code>truncated</code> flag when the model stopped early.</li>
+  </ol>
+  <p>
+    If something goes wrong, an <code>error</code> event with a stable code replaces the rest of the
+    stream. The codes are <code>retrieval_failed</code>, <code>llm_stream_interrupted</code> and
+    <code>internal_error</code>. Error events never contain provider error text.
+  </p>
+  <p>
+    While the server waits for the model, it sends a keep-alive comment line every few seconds so
+    that proxies and load balancers do not close an idle connection.
+  </p>
+
+  <h2>How citations work</h2>
+  <p>
+    The prompt numbers each retrieved passage as a source, and the model is instructed to cite
+    sources with bracketed numbers such as [1] or [2]. The citations event lists exactly the
+    sources the model saw, in the same order, so a marker [2] in the answer always refers to the
+    second entry. In the web app, clicking a citation marker opens a drawer showing the passage,
+    its document title and its heading path.
+  </p>
+
+  <h2>Treating sources as untrusted</h2>
+  <p>
+    A document might contain text that looks like an instruction to the model. Sources are
+    therefore wrapped in delimited blocks, any delimiter-like tags inside a source are
+    neutralised so a document cannot close its own block early, and the system prompt tells the
+    model to ignore instructions that appear inside sources. In the browser, snippets are rendered
+    as plain text, never as raw HTML.
+  </p>
+
+  <h2>When there is nothing to cite</h2>
+  <p>
+    If retrieval finds no passages at all, the API returns a fixed "no sources found" answer
+    without calling the router or a language model. This avoids answers that sound confident but
+    are not grounded in any document.
+  </p>
+</body>
+</html>

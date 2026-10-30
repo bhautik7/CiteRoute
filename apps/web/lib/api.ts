@@ -10,6 +10,8 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message = `Request failed (${status})`,
+    /** The server's `detail` text, when it sent one (for mapping, not for display). */
+    readonly detail?: string,
   ) {
     super(message);
     this.name = "ApiError";
@@ -91,4 +93,84 @@ export function login(password: string): Promise<string> {
 /** A fresh demo token (each demo visitor gets their own chat sessions). */
 export function demoLogin(): Promise<string> {
   return postForToken("/auth/demo");
+}
+
+// ---- documents -------------------------------------------------------------------
+
+export type DocumentStatus = "pending" | "processing" | "ready" | "failed";
+
+/** `DocumentOut` from the API. */
+export interface DocumentInfo {
+  id: string;
+  workspace: string;
+  title: string;
+  source_type: string;
+  source_uri: string | null;
+  status: DocumentStatus;
+  error: string | null;
+  created_at: string;
+}
+
+export interface IngestResult {
+  document: DocumentInfo;
+  /** false when identical bytes were already in the library (HTTP 200, not 202) */
+  created: boolean;
+}
+
+async function failure(res: Response): Promise<ApiError> {
+  let detail: string | undefined;
+  try {
+    const body: unknown = await res.json();
+    const d = (body as { detail?: unknown } | null)?.detail;
+    if (typeof d === "string") detail = d;
+  } catch {
+    // no JSON body
+  }
+  return new ApiError(res.status, undefined, detail);
+}
+
+type JsonInit = Omit<RequestInit, "headers"> & { headers?: Record<string, string> };
+
+async function documentsFetch(path: string, init: JsonInit = {}): Promise<Response> {
+  const res = await fetch(`${API_URL}/documents${path}`, {
+    ...init,
+    headers: { Accept: "application/json", ...authHeaders(), ...init.headers },
+    cache: "no-store",
+  });
+  checkAuthorized(res);
+  if (!res.ok) throw await failure(res);
+  return res;
+}
+
+async function ingestResult(res: Response): Promise<IngestResult> {
+  return { document: (await res.json()) as DocumentInfo, created: res.status !== 200 };
+}
+
+/** GET /documents: the caller's workspace, newest first. */
+export async function listDocuments(signal?: AbortSignal): Promise<DocumentInfo[]> {
+  const res = await documentsFetch("", { signal });
+  return (await res.json()) as DocumentInfo[];
+}
+
+/** POST /documents (multipart field `file`); owner only. */
+export async function uploadDocument(file: File): Promise<IngestResult> {
+  const body = new FormData();
+  body.append("file", file);
+  return ingestResult(await documentsFetch("", { method: "POST", body }));
+}
+
+/** POST /documents/url: the API fetches the page (public http(s) addresses only). */
+export async function ingestUrl(url: string): Promise<IngestResult> {
+  return ingestResult(
+    await documentsFetch("/url", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+    }),
+  );
+}
+
+/** DELETE /documents/{id}; owner only. */
+export async function deleteDocument(id: string): Promise<void> {
+  await documentsFetch(`/${encodeURIComponent(id)}`, { method: "DELETE" });
 }

@@ -1,0 +1,43 @@
+DocAIRAG Glossary
+
+Short definitions of terms used throughout the DocAIRAG documentation.
+
+Retrieval-augmented generation (RAG): answering a question by first retrieving relevant passages from a document collection and then asking a language model to answer using only those passages, with citations.
+
+Chunk: a piece of a document, at most 500 tokens long, that is embedded and indexed as one unit. Each chunk belongs to exactly one section and keeps that section's heading path.
+
+Heading path: the list of headings above a passage, for example "Deployment > Environment variables". It is shown with citations.
+
+Dense vector: a 768-dimensional embedding from gemini-embedding-001 that represents the meaning of a text.
+
+Sparse vector: a BM25-style keyword vector computed locally. It favours exact terms such as error codes and configuration names.
+
+Hybrid search: running dense and sparse search together and combining their rankings.
+
+Reciprocal Rank Fusion (RRF): a way to merge ranked lists by summing 1 / (k + rank) for each item. It uses ranks only, so it does not need comparable scores.
+
+Reranker: a model that scores a question and a passage together. DocAIRAG tries Cohere Rerank, then a local cross-encoder, then a lexical scorer.
+
+Strong tier and weak tier: the two groups of language models. The strong tier is more capable and more expensive; the weak tier is faster and cheaper.
+
+Strong win rate: in RouteLLM, the predicted probability that the strong model's answer beats the weak model's. A threshold on this score decides the tier.
+
+Circuit breaker: a guard that stops calling a failing provider for a cooldown period after repeated failures, then lets a trial request through.
+
+Degraded mode: a reduced but useful behaviour during an outage, such as a retrieval-only answer that lists relevant passages when no language model is reachable.
+
+Time to first token (TTFT): the delay between sending a question and receiving the first piece of the answer. It is the latency users notice most.
+
+Server-Sent Events (SSE): a simple HTTP streaming format in which the server sends named events, each with a data line, separated by blank lines.
+
+Workspace: the partition a document belongs to, either "owner" or "demo". Every search is filtered by workspace.
+
+Content hash: the SHA-256 digest of a document's raw bytes, used to detect duplicates within a workspace.
+
+SLO (service level objective): a target for reliability, such as 95% of chat requests receiving a first token within 3 seconds.
+
+Error budget: the amount of failure an SLO allows, for example 1% of requests over 28 days.
+
+Burn rate: how quickly the error budget is being used up. Alerts are based on burn rate rather than on single failures.
+
+SSRF (server-side request forgery): an attack that tricks a server into fetching internal addresses. The URL fetcher blocks non-public addresses to prevent it.

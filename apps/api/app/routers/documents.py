@@ -12,18 +12,16 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import storage
 from app.config import get_settings
 from app.db import get_db
 from app.deps import Principal, get_principal, require_owner
-from app.ingest import fetch
+from app.ingest import fetch, service
 from app.ingest.parsers import SUPPORTED_EXTENSIONS
 from app.ingest.upload import InvalidUpload, UploadTooLarge, read_multipart_file
 from app.models import Document
-from app.worker import tasks
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -79,89 +77,6 @@ def sanitize_filename(name: str | None) -> str:
     path = PurePosixPath(base)
     stem, suffix = path.stem[:200], path.suffix[:16].lower()
     return f"{stem or 'upload'}{suffix}"
-
-
-def _create_document(
-    session: Session,
-    store: storage.ObjectStore,
-    principal: Principal,
-    data: bytes,
-    *,
-    ext: str,
-    title: str,
-    source_type: str,
-    source_uri: str,
-) -> tuple[Document, bool]:
-    """Store + insert + enqueue, or return the existing document for identical bytes."""
-    digest = hashlib.sha256(data).hexdigest()
-    lookup = select(Document).where(
-        Document.workspace == principal.workspace, Document.content_hash == digest
-    )
-    existing = session.scalars(lookup).first()
-    if existing is not None and existing.status != "failed":
-        return existing, False
-
-    key = f"{principal.workspace}/{digest}{ext}"
-    store.put(key, data)
-    if existing is not None:  # earlier attempt failed: retry it under the same id
-        existing.status, existing.error = "pending", None
-        existing.storage_key = key
-        session.commit()
-        _enqueue(session, existing)
-        return existing, True
-    doc = Document(
-        workspace=principal.workspace,
-        title=title[:512],
-        source_type=source_type,
-        source_uri=source_uri,
-        content_hash=digest,
-        storage_key=key,
-        status="pending",
-    )
-    session.add(doc)
-    try:
-        session.commit()
-    except IntegrityError:
-        session.rollback()  # concurrent upload of the same bytes won the race
-        winner = session.scalars(lookup).first()
-        if winner is None:
-            raise
-        return winner, False
-
-    _enqueue(session, doc)
-    return doc, True
-
-
-def _enqueue(session: Session, doc: Document) -> None:
-    try:
-        tasks.ingest_document.delay(str(doc.id))
-    except Exception:
-        logger.exception("could not enqueue ingestion for %s", doc.id)
-        doc.status = "failed"
-        doc.error = "Could not queue ingestion"
-        session.commit()
-    # pick up status written by an eager/fast worker, unless it was deleted meanwhile
-    if session.scalar(select(Document.id).where(Document.id == doc.id)) is not None:
-        session.refresh(doc)
-
-
-def _remove_document(session: Session, store: storage.ObjectStore, doc: Document) -> None:
-    """Delete chunks, the row, and the stored object unless another row shares it."""
-    tasks.delete_chunks(doc)
-    key, doc_id = doc.storage_key, doc.id
-    session.delete(doc)
-    session.commit()
-    if not key:
-        return
-    shared = session.scalar(
-        select(Document.id).where(Document.storage_key == key, Document.id != doc_id).limit(1)
-    )
-    if shared is not None:
-        return
-    try:
-        store.delete(key)
-    except Exception:
-        logger.exception("could not delete stored object %s", key)
 
 
 _UPLOAD_OPENAPI: dict[str, Any] = {
@@ -225,10 +140,10 @@ async def upload_document(
         )
 
     doc, created = await run_in_threadpool(
-        _create_document,
+        service.create_document,
         session,
         store,
-        principal,
+        principal.workspace,
         data,
         ext=ext,
         title=PurePosixPath(filename).stem,
@@ -268,11 +183,11 @@ def ingest_url(
         )
     ).first()
     if previous is not None and previous.content_hash != hashlib.sha256(data).hexdigest():
-        _remove_document(session, store, previous)  # page changed: replace the old version
-    doc, created = _create_document(
+        service.remove_document(session, store, previous)  # page changed: replace it
+    doc, created = service.create_document(
         session,
         store,
-        principal,
+        principal.workspace,
         data,
         ext=ext,
         title=url,
@@ -320,4 +235,4 @@ def delete_document(
     session: Annotated[Session, Depends(get_db)],
     store: Annotated[storage.ObjectStore, Depends(get_store)],
 ) -> None:
-    _remove_document(session, store, _get_owned(session, principal, document_id))
+    service.remove_document(session, store, _get_owned(session, principal, document_id))

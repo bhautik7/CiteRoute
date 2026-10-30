@@ -1,6 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { API_URL, ApiError, demoLogin, login, streamChat } from "@/lib/api";
+import {
+  API_URL,
+  ApiError,
+  deleteDocument,
+  demoLogin,
+  ingestUrl,
+  listDocuments,
+  login,
+  streamChat,
+  uploadDocument,
+} from "@/lib/api";
 import { getAuth, onUnauthorized, setAuth } from "@/lib/auth";
 import type { ChatEvent } from "@/lib/sse";
 
@@ -119,6 +129,91 @@ describe("login", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 401 })));
     await expect(login("bad")).rejects.toMatchObject({ status: 401 });
     expect(listener).not.toHaveBeenCalled();
+    unsubscribe();
+  });
+});
+
+describe("documents api", () => {
+  const DOC = {
+    id: "d1",
+    workspace: "owner",
+    title: "notes",
+    source_type: "upload",
+    source_uri: "notes.md",
+    status: "pending",
+    error: null,
+    created_at: "2026-10-29T12:00:00Z",
+  };
+
+  it("lists_documents_with_bearer_token", async () => {
+    setAuth("tok-1", "demo");
+    const fetchMock = vi.fn(async () => Response.json([DOC]));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await listDocuments()).toEqual([DOC]);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${API_URL}/documents`);
+    expect(new Headers(init.headers).get("Authorization")).toBe("Bearer tok-1");
+  });
+
+  it("uploads_multipart_and_reports_created_or_duplicate", async () => {
+    setAuth("tok-1", "owner");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(DOC, { status: 202 }))
+      .mockResolvedValueOnce(Response.json(DOC, { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const f = new File(["# hi"], "notes.md");
+
+    expect(await uploadDocument(f)).toEqual({ document: DOC, created: true });
+    expect(await uploadDocument(f)).toEqual({ document: DOC, created: false });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${API_URL}/documents`);
+    expect(init.method).toBe("POST");
+    expect((init.body as FormData).get("file")).toBeInstanceOf(File);
+    // the browser sets the multipart boundary itself
+    expect(new Headers(init.headers).has("Content-Type")).toBe(false);
+  });
+
+  it("ingests_url_as_json", async () => {
+    setAuth("tok-1", "owner");
+    const fetchMock = vi.fn(async () => Response.json(DOC, { status: 202 }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await ingestUrl("https://example.com")).toEqual({ document: DOC, created: true });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${API_URL}/documents/url`);
+    expect(JSON.parse(init.body as string)).toEqual({ url: "https://example.com" });
+  });
+
+  it("deletes_by_id", async () => {
+    setAuth("tok-1", "owner");
+    const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await deleteDocument("a/b");
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`${API_URL}/documents/a%2Fb`);
+    expect(init.method).toBe("DELETE");
+  });
+
+  it("errors_carry_status_and_server_detail", async () => {
+    setAuth("tok-1", "owner");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ detail: "File exceeds the 10-byte upload limit" }, { status: 413 })),
+    );
+    await expect(uploadDocument(new File(["x"], "a.md"))).rejects.toMatchObject({
+      status: 413,
+      detail: "File exceeds the 10-byte upload limit",
+    });
+  });
+
+  it("401_on_documents_clears_token_and_notifies", async () => {
+    setAuth("expired", "owner");
+    const listener = vi.fn();
+    const unsubscribe = onUnauthorized(listener);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 401 })));
+    await expect(listDocuments()).rejects.toMatchObject({ status: 401 });
+    expect(getAuth()).toBeNull();
+    expect(listener).toHaveBeenCalledTimes(1);
     unsubscribe();
   });
 });
