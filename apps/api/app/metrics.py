@@ -46,6 +46,7 @@ is a development/test environment; anywhere else it is a 404. ``X-Forwarded-For`
 never consulted.
 """
 
+import functools
 import hmac
 import ipaddress
 import logging
@@ -308,6 +309,21 @@ def reset() -> Metrics:
 # -- recording helpers (labels are normalised here) -----------------------------------
 
 
+def _fail_soft[**P](fn: Callable[P, None]) -> Callable[P, None]:
+    """Metrics are best effort: a failing metric (unwritable multiprocess dir, ...) is
+    logged and dropped, never raised into the request or Celery task being measured."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> None:
+        try:
+            fn(*args, **kwargs)
+        except Exception as exc:
+            log.warning("metric %s dropped (%s)", fn.__name__, type(exc).__name__)
+
+    return wrapper
+
+
+@_fail_soft
 def observe_http(method: str, route: str, status_code: int, seconds: float) -> None:
     m = get_metrics()
     verb = method.upper() if method.upper() in HTTP_METHODS else "OTHER"
@@ -315,6 +331,7 @@ def observe_http(method: str, route: str, status_code: int, seconds: float) -> N
     m.http_duration.labels(verb, route).observe(seconds)
 
 
+@_fail_soft
 def observe_stage(stage: str, seconds: float) -> None:
     if stage in STAGES:
         get_metrics().stage_duration.labels(stage).observe(seconds)
@@ -324,18 +341,22 @@ def _tier(tier: str) -> str:
     return tier if tier in TIERS else "other"
 
 
+@_fail_soft
 def record_route_decision(tier: str) -> None:
     get_metrics().route_decisions.labels(_tier(tier)).inc()
 
 
+@_fail_soft
 def observe_ttft(tier: str, seconds: float) -> None:
     get_metrics().ttft.labels(_tier(tier)).observe(seconds)
 
 
+@_fail_soft
 def record_degraded(reason: str) -> None:
     get_metrics().degraded.labels(reason).inc()
 
 
+@_fail_soft
 def record_llm_usage(model: str, tokens_in: int, tokens_out: int, cost_usd: float) -> None:
     m, name = get_metrics(), _bounded(model)
     m.llm_tokens.labels(name, "in").inc(max(0, tokens_in))
@@ -343,27 +364,33 @@ def record_llm_usage(model: str, tokens_in: int, tokens_out: int, cost_usd: floa
     m.llm_cost.labels(name).inc(max(0.0, cost_usd))
 
 
+@_fail_soft
 def record_llm_error(provider: str, kind: str) -> None:
     get_metrics().llm_errors.labels(_bounded(provider), kind).inc()
 
 
+@_fail_soft
 def record_llm_fallback(tier: str) -> None:
     get_metrics().llm_fallbacks.labels(_tier(tier)).inc()
 
 
+@_fail_soft
 def observe_ingest(outcome: str, seconds: float) -> None:
     get_metrics().ingest_duration.labels(outcome).observe(seconds)
 
 
+@_fail_soft
 def record_ingest_failure(reason: str) -> None:
     get_metrics().ingest_failures.labels(reason).inc()
 
 
+@_fail_soft
 def record_cache(cache: str, hit: bool) -> None:
     m = get_metrics()
     (m.cache_hits if hit else m.cache_misses).labels(cache).inc()
 
 
+@_fail_soft
 def record_rate_limited(route: str) -> None:
     get_metrics().rate_limited.labels(route).inc()
 

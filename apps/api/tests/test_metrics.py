@@ -381,3 +381,18 @@ def test_multiprocess_mode_exposes_worker_metrics_through_api(tmp_path: Path) ->
     output = generate_latest(metrics.multiprocess_registry(str(tmp_path))).decode()
     assert 'ingest_failures_total{reason="parse_error"} 1.0' in output
     assert 'ingest_duration_seconds_count{outcome="failed"} 1.0' in output
+
+
+def test_metric_helpers_never_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failing metric (e.g. an unwritable multiprocess dir) must not fail the request or
+    Celery task being measured."""
+
+    def boom() -> None:
+        raise FileNotFoundError("/tmp/prometheus/histogram_1.db")
+
+    monkeypatch.setattr(metrics, "get_metrics", boom)
+    metrics.observe_ingest("ok", 1.0)
+    metrics.record_ingest_failure("parse_error")
+    metrics.observe_stage("retrieve", 0.1)
+    metrics.record_cache("embedding", True)
+    metrics.record_rate_limited("chat")

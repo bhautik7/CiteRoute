@@ -268,7 +268,7 @@
     {
       "type": "stat",
       "title": "Saved vs strong-only",
-      "description": "1 - estimated cost / cost of the same tokens at the strong model's list price (gemini-2.5-flash, app/cost.py; dashboard constants strong_*_usd_per_mtok).",
+      "description": "1 - estimated cost / cost of the same tokens at the strong model's list price (gemini-3.6-flash, app/cost.py; dashboard constants strong_*_usd_per_mtok).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

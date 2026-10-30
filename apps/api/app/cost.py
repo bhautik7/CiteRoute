@@ -18,6 +18,13 @@ log = logging.getLogger(__name__)
 
 # model id -> (USD per 1M input tokens, USD per 1M output tokens)
 PRICES: dict[str, tuple[float, float]] = {
+    # ESTIMATES (not verified against the providers' price pages): current defaults. The 3.x
+    # Gemini entries reuse the 2.5 tier's prices; the gpt-oss entries are Groq's list prices
+    # as last recalled. Check them before quoting the cost-saved figures anywhere.
+    "gemini-3.6-flash": (0.30, 2.50),
+    "gemini-3.5-flash-lite": (0.10, 0.40),
+    "gpt-oss-120b": (0.15, 0.75),  # looked up without the "openai/" prefix (_normalise)
+    "gpt-oss-20b": (0.10, 0.50),
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.5-flash-lite": (0.10, 0.40),
     "gemini-2.0-flash": (0.10, 0.40),
