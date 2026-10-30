@@ -1,0 +1,303 @@
+name: Deploy
+
+# Continuous deployment (docs/deploy.md has the setup and the full list of settings).
+#
+# * A push to main or a v* tag runs CI; when that CI run succeeds, this workflow deploys
+#   the exact commit it tested:
+#   - api: the Hugging Face Space tree (infra/hf-space/assemble.sh) is pushed to the Space
+#     repository, the job waits for the Space to build and run that revision, then smoke
+#     tests /healthz and /healthz/deep.
+#   - web: only when the Vercel CLI path is configured (VERCEL_TOKEN secret plus the
+#     VERCEL_ORG_ID / VERCEL_PROJECT_ID variables). The recommended setup is Vercel's Git
+#     integration instead, which deploys apps/web on its own and needs nothing here.
+# * workflow_dispatch deploys the selected branch's head without waiting for CI, and can
+#   run `alembic upgrade head` against production first (PROD_DATABASE_URL secret). The
+#   container itself migrates on start when the Space sets RUN_MIGRATIONS=1.
+#
+# Every target skips with a notice when its secrets/variables are unset (forks, or before
+# provisioning), so the workflow never fails for lack of configuration.
+#
+# Settings (Settings > Secrets and variables > Actions):
+#   secrets:   HF_TOKEN (write token for the Space), VERCEL_TOKEN (optional, CLI path),
+#              PROD_DATABASE_URL (optional, manual migrations)
+#   variables: HF_SPACE (owner/space-name), HF_SPACE_URL (optional; default derived from
+#              HF_SPACE), VERCEL_ORG_ID / VERCEL_PROJECT_ID (CLI path), WEB_URL (optional,
+#              web smoke test)
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      deploy_api:
+        description: Deploy the API to the Hugging Face Space
+        type: boolean
+        default: true
+      deploy_web:
+        description: Deploy the web app with the Vercel CLI (when configured)
+        type: boolean
+        default: true
+      run_migrations:
+        description: Run alembic upgrade head against PROD_DATABASE_URL first
+        type: boolean
+        default: false
+
+permissions: {}
+
+# one deployment at a time; a newer one waits instead of cancelling a half-done push
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    # workflow_run: only green CI runs of pushes to this repository (main or a v* tag)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       (github.event.workflow_run.head_branch == 'main' ||
+        startsWith(github.event.workflow_run.head_branch, 'v')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      sha: ${{ steps.ref.outputs.sha }}
+    steps:
+      - id: ref
+        env:
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_REF: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          sha=${RUN_SHA:-$GITHUB_SHA}
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Deploying ${sha} (${RUN_REF:-$GITHUB_REF_NAME}, $GITHUB_EVENT_NAME)"
+
+  migrate:
+    needs: gate
+    if: github.event_name == 'workflow_dispatch' && inputs.run_migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - id: config
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::notice::PROD_DATABASE_URL is not set; skipping migrations (set RUN_MIGRATIONS=1 on the Space instead)"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.config.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - if: steps.config.outputs.enabled == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - if: steps.config.outputs.enabled == 'true'
+        working-directory: apps/api
+        run: pip install -c requirements.lock -e .
+      - if: steps.config.outputs.enabled == 'true'
+        name: alembic upgrade head
+        working-directory: apps/api
+        env:
+          APP_ENV: production
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+        run: |
+          alembic upgrade head
+          alembic current
+
+  api:
+    needs: [gate, migrate]
+    if: >-
+      !cancelled() && needs.gate.result == 'success' && needs.migrate.result != 'failure' &&
+      (github.event_name != 'workflow_dispatch' || inputs.deploy_api)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment:
+      name: production
+      url: ${{ steps.config.outputs.url }}
+    permissions:
+      contents: read
+    steps:
+      - id: config
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ vars.HF_SPACE }}
+          HF_SPACE_URL: ${{ vars.HF_SPACE_URL }}
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$HF_SPACE" ]; then
+            echo "::notice::HF_TOKEN secret or HF_SPACE variable is not set; skipping the API deploy (docs/deploy.md)"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$HF_SPACE" in
+            */*) ;;
+            *) echo "::error::HF_SPACE must be <owner>/<space-name>"; exit 1 ;;
+          esac
+          if [ -z "$HF_SPACE_URL" ]; then
+            # https://<owner>-<space>.hf.space (lowercase; '_' and '.' become '-')
+            HF_SPACE_URL="https://$(printf '%s' "$HF_SPACE" | tr '[:upper:]' '[:lower:]' | tr '/_.' '---').hf.space"
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "url=${HF_SPACE_URL%/}" >> "$GITHUB_OUTPUT"
+
+      - if: steps.config.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+
+      - if: steps.config.outputs.enabled == 'true'
+        name: Assemble the Space tree
+        run: infra/hf-space/assemble.sh "$RUNNER_TEMP/hf-space"
+
+      - if: steps.config.outputs.enabled == 'true'
+        id: push
+        name: Push to the Space repository
+        working-directory: ${{ runner.temp }}/hf-space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ vars.HF_SPACE }}
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          # The Space repository holds generated contents only: each deploy is one commit,
+          # force-pushed. The token travels in a header, never in a URL or the log.
+          git init -q -b main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Deploy ${SHA} from ${GITHUB_REPOSITORY}"
+          auth=$(printf '%s:%s' "${HF_SPACE%%/*}" "$HF_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c credential.helper= -c "http.https://huggingface.co/.extraheader=Authorization: Basic $auth" \
+            push --force --quiet "https://huggingface.co/spaces/${HF_SPACE}" HEAD:main
+          echo "space_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Pushed Space revision $(git rev-parse --short HEAD)"
+
+      - if: steps.config.outputs.enabled == 'true'
+        name: Wait for the Space to build and run this revision
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ vars.HF_SPACE }}
+          SPACE_SHA: ${{ steps.push.outputs.space_sha }}
+        run: |
+          # Runtime API: {"stage": "BUILDING" | "RUNNING" | "BUILD_ERROR" | ..., "sha": ...}.
+          # Until the new revision runs, the old container may still answer /healthz, so
+          # wait for this revision (or, if the API omits the sha, for a build to pass).
+          deadline=$((SECONDS + 1800))
+          seen_build=
+          while :; do
+            body=$(curl -fsS --max-time 20 -H "Authorization: Bearer $HF_TOKEN" \
+              "https://huggingface.co/api/spaces/${HF_SPACE}/runtime" || echo '{}')
+            stage=$(printf '%s' "$body" | jq -r '.stage // "UNKNOWN"')
+            sha=$(printf '%s' "$body" | jq -r '.sha // ""')
+            ours=
+            if [ "$sha" = "$SPACE_SHA" ] || { [ -z "$sha" ] && [ -n "$seen_build" ]; }; then ours=1; fi
+            echo "stage=$stage revision=${sha:-unknown}"
+            case "$stage" in
+              BUILDING|RUNNING_BUILDING|APP_STARTING|RUNNING_APP_STARTING) seen_build=1 ;;
+              RUNNING)
+                if [ -n "$ours" ]; then break; fi ;;
+              BUILD_ERROR|RUNTIME_ERROR|CONFIG_ERROR|NO_APP_FILE)
+                if [ -n "$ours" ] || [ -n "$seen_build" ]; then
+                  echo "::error::Space is in $stage; see the Space's build/container logs"
+                  exit 1
+                fi ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::timed out waiting for the Space to run revision $SPACE_SHA"
+              exit 1
+            fi
+            sleep 15
+          done
+
+      - if: steps.config.outputs.enabled == 'true'
+        name: Smoke test
+        env:
+          URL: ${{ steps.config.outputs.url }}
+        run: |
+          # A Space that just started (or woke from sleep) can take 2-3 minutes to answer.
+          code=
+          for _ in $(seq 1 24); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$URL/healthz" || true)
+            [ "$code" = 200 ] && break
+            sleep 10
+          done
+          echo "/healthz: HTTP $code"
+          [ "$code" = 200 ] || { echo "::error::/healthz did not answer 200"; exit 1; }
+          # dependencies: Postgres down -> 503 (fail); Qdrant/Redis down -> degraded (warn)
+          body=$(curl -sS --max-time 30 -w '\n%{http_code}' "$URL/healthz/deep" || true)
+          code=$(printf '%s' "$body" | tail -n 1)
+          report=$(printf '%s' "$body" | sed '$d')
+          echo "/healthz/deep: HTTP $code $report"
+          status=$(printf '%s' "$report" | jq -r '.status // "unknown"' 2>/dev/null || echo unknown)
+          case "$status" in
+            ok) ;;
+            degraded) echo "::warning::/healthz/deep reports degraded: $report" ;;
+            *) echo "::error::/healthz/deep reports $status (HTTP $code)"; exit 1 ;;
+          esac
+
+  web:
+    needs: [gate, api]
+    if: >-
+      !cancelled() && needs.gate.result == 'success' && needs.api.result != 'failure' &&
+      (github.event_name != 'workflow_dispatch' || inputs.deploy_web)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    permissions:
+      contents: read
+    env:
+      VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+      VERCEL_TELEMETRY_DISABLED: "1"
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - id: config
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          if [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
+            echo "::notice::Vercel CLI deploy not configured; the web app deploys through Vercel's Git integration (docs/deploy.md)"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.config.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - if: steps.config.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # Run from the repository root: the Vercel project's Root Directory is apps/web.
+      - if: steps.config.outputs.enabled == 'true'
+        name: Build and deploy with the Vercel CLI
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          npm install --global vercel@63.1.2
+          vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+          vercel build --prod --token="$VERCEL_TOKEN"
+          vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN" > "$RUNNER_TEMP/vercel-url"
+          echo "Deployed: $(cat "$RUNNER_TEMP/vercel-url")"
+      - if: steps.config.outputs.enabled == 'true' && vars.WEB_URL != ''
+        name: Smoke test
+        env:
+          WEB_URL: ${{ vars.WEB_URL }}
+        run: |
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --retry 3 --retry-delay 10 \
+            --retry-all-errors "$WEB_URL" || true)
+          echo "$WEB_URL: HTTP $code"
+          [ "$code" = 200 ] || { echo "::error::web app did not answer 200"; exit 1; }

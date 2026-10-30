@@ -10,7 +10,11 @@ Fails (exit 1) when:
   required section;
 * a PromQL expression (dashboards, alerts, recording rules) uses a metric that
   apps/api/app/metrics.py does not define (standard ``up``/``process_*`` excepted, plus
-  the recording rules defined next to the alerts), or a label that metric does not have.
+  the recording rules defined next to the alerts), or a label that metric does not have;
+* the production supervisord config (infra/supervisord.conf) drifts from what the metrics
+  and the worker rely on: the API must run one uvicorn worker, the Celery worker must use
+  every switch in ``WORKER_ARGS`` (apps/api/app/worker/celery_app.py), and both programs
+  must get ``PROMETHEUS_MULTIPROC_DIR``.
 
 Needs only python3 and PyYAML. promtool checks live in validate.sh.
 """
@@ -18,6 +22,7 @@ Needs only python3 and PyYAML. promtool checks live in validate.sh.
 from __future__ import annotations
 
 import ast
+import configparser
 import json
 import re
 import sys
@@ -31,6 +36,8 @@ except ModuleNotFoundError:  # pragma: no cover - environment problem, not a fin
 ROOT = Path(__file__).resolve().parent.parent
 INFRA = ROOT / "infra"
 METRICS_PY = ROOT / "apps/api/app/metrics.py"
+CELERY_APP_PY = ROOT / "apps/api/app/worker/celery_app.py"
+SUPERVISORD_CONF = INFRA / "supervisord.conf"
 RULES = INFRA / "grafana/alerts.yaml"
 DASHBOARDS = INFRA / "grafana/dashboards"
 RUNBOOKS = ROOT / "docs/runbooks"
@@ -274,6 +281,48 @@ def check_dashboards(catalogue: dict[str, set[str]]) -> None:
                     scan_expr(expr, where, catalogue)
 
 
+def worker_args() -> tuple[str, ...]:
+    tree = ast.parse(CELERY_APP_PY.read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "WORKER_ARGS" for t in node.targets
+        ):
+            return tuple(ast.literal_eval(node.value))
+    fail(f"{CELERY_APP_PY.relative_to(ROOT)}: WORKER_ARGS not found")
+    return ()
+
+
+def check_supervisord() -> None:
+    rel = SUPERVISORD_CONF.relative_to(ROOT)
+    conf = configparser.RawConfigParser(inline_comment_prefixes=None)
+    try:
+        conf.read_string(SUPERVISORD_CONF.read_text())
+    except configparser.Error as exc:
+        fail(f"{rel}: does not parse ({exc})")
+        return
+    programs = {"api": "uvicorn app.main:app", "worker": "celery -A app.worker.celery_app worker"}
+    for name, needle in programs.items():
+        section = f"program:{name}"
+        if not conf.has_section(section):
+            fail(f"{rel}: missing [{section}]")
+            continue
+        command = conf.get(section, "command", fallback="")
+        if needle not in command:
+            fail(f"{rel}: [{section}] command does not run {needle!r}")
+        env = conf.get(section, "environment", fallback="")
+        if "PROMETHEUS_MULTIPROC_DIR=" not in env:
+            fail(f"{rel}: [{section}] does not set PROMETHEUS_MULTIPROC_DIR")
+    api = conf.get("program:api", "command", fallback="")
+    if not re.search(r"--workers 1\b", api):
+        fail(f"{rel}: the API must run exactly one uvicorn worker (--workers 1)")
+    worker = conf.get("program:worker", "command", fallback="")
+    for arg in worker_args():
+        if arg not in worker.split():
+            fail(f"{rel}: worker command lacks {arg} (WORKER_ARGS in celery_app.py)")
+    if not conf.has_section("eventlistener:fatal_listener"):
+        fail(f"{rel}: missing [eventlistener:fatal_listener] (container must exit on FATAL)")
+
+
 def main() -> int:
     for rel in YAML_FILES:
         load_yaml(rel)
@@ -284,12 +333,16 @@ def main() -> int:
         fail("could not parse the metric catalogue from apps/api/app/metrics.py")
     alerts = check_rules(catalogue)
     check_dashboards(catalogue)
+    check_supervisord()
     if errors:
         print(f"validate: {len(errors)} problem(s)", file=sys.stderr)
         for e in errors:
             print(f"  - {e}", file=sys.stderr)
         return 1
-    print(f"validate: OK ({len(alerts)} alerts with runbooks, dashboards and PromQL checked)")
+    print(
+        f"validate: OK ({len(alerts)} alerts with runbooks, dashboards, PromQL and "
+        "supervisord config checked)"
+    )
     return 0
 
 
