@@ -4,8 +4,6 @@ Document Q&A with retrieval-augmented generation: hybrid retrieval, reranking, c
 model routing and cited, streamed answers, deployed on free tiers with production-style
 operations (OpenTelemetry, Prometheus metrics, SLOs, alerts and runbooks).
 
-**Live demo:** _coming soon (Vercel URL to be added after the first production deploy)_
-
 ## Architecture
 
 ```mermaid
