@@ -15,9 +15,9 @@ missed.
 
 ## Dashboards and queries
 
-- **DocAIRAG / RAG pipeline** with a 7-day range: "Stage latency p95", "Time to first
+- **CiteRoute / RAG pipeline** with a 7-day range: "Stage latency p95", "Time to first
   token by tier".
-- **DocAIRAG / Routing and cost**: tier split and fallbacks over the same range.
+- **CiteRoute / Routing and cost**: tier split and fallbacks over the same range.
 - Slow share by tier over 3 days:
   ```promql
   1 - sum by (tier) (increase(chat_ttft_seconds_bucket{job="docairag",le="5.0"}[3d]))

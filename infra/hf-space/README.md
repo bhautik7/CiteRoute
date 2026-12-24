@@ -1,16 +1,16 @@
 ---
-title: DocAIRAG API
+title: CiteRoute API
 colorFrom: indigo
 colorTo: gray
 sdk: docker
 app_port: 7860
 pinned: false
-short_description: FastAPI + Celery backend of the DocAIRAG RAG demo
+short_description: FastAPI + Celery backend of the CiteRoute RAG demo
 ---
 
-# DocAIRAG API
+# CiteRoute API
 
-This Space runs the backend of [DocAIRAG](https://github.com/bhautik7/DocAIRAG): a FastAPI
+This Space runs the backend of [CiteRoute](https://github.com/bhautik7/CiteRoute): a FastAPI
 app (uvicorn) and the Celery ingestion worker in one container under supervisord.
 
 Its contents are generated from the GitHub repository by `infra/hf-space/assemble.sh` and

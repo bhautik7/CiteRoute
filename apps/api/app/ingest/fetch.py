@@ -37,7 +37,7 @@ ALLOWED_CONTENT_TYPES = frozenset(
     {"text/html", "application/xhtml+xml", "application/pdf", "text/plain", "text/markdown"}
 )
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
-_USER_AGENT = "DocAIRAG-fetcher/0.1"
+_USER_AGENT = "CiteRoute-fetcher/0.1"
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
 

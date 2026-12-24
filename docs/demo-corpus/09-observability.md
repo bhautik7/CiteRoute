@@ -1,6 +1,6 @@
 # Observability: Traces, Metrics and Alerts
 
-Observability answers the question "how would we know this is broken, and why?" before users have to report it. DocAIRAG's observability design uses the three standard signals: traces, metrics and logs.
+Observability answers the question "how would we know this is broken, and why?" before users have to report it. CiteRoute's observability design uses the three standard signals: traces, metrics and logs.
 
 ## Traces with OpenTelemetry
 

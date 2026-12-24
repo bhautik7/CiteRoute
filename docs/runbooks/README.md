@@ -21,7 +21,7 @@ the alert in kebab-case, and each alert links to its file through `runbook_url`.
 
 ## Common tools
 
-- **Dashboards** (Grafana folder "DocAIRAG"): Overview, RAG pipeline, Routing and cost,
+- **Dashboards** (Grafana folder "CiteRoute"): Overview, RAG pipeline, Routing and cost,
   Ingestion. The local stack is at http://localhost:3300 (`make up-obs`).
 - **Traces** (Grafana > Explore > Tempo). Use TraceQL with the span names
   `rag.retrieve`, `rag.rewrite`, `rag.rerank`, `rag.route` and `rag.generate`, and the

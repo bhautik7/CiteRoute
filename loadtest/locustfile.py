@@ -1,4 +1,4 @@
-"""Locust load test for the DocAIRAG API (see loadtest/README.md).
+"""Locust load test for the CiteRoute API (see loadtest/README.md).
 
 Users (weights from BROWSE_WEIGHT / CHAT_WEIGHT / UPLOAD_WEIGHT, default 6/3/1):
 

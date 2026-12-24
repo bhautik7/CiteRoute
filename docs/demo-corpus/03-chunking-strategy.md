@@ -1,6 +1,6 @@
 # Chunking Strategy
 
-Retrieval works on chunks, not whole documents. A good chunk is small enough to be specific and large enough to carry a complete thought. DocAIRAG uses structure-aware, token-bounded chunking.
+Retrieval works on chunks, not whole documents. A good chunk is small enough to be specific and large enough to carry a complete thought. CiteRoute uses structure-aware, token-bounded chunking.
 
 ## Token budget
 

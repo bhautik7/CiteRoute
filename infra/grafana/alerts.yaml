@@ -1,4 +1,4 @@
-# DocAIRAG SLO recording rules and alerts, in Prometheus rule-file format.
+# CiteRoute SLO recording rules and alerts, in Prometheus rule-file format.
 #
 # Why this format (not Grafana-managed provisioning): one compact file that the local
 # Prometheus loads as is, that promtool checks and unit-tests (alerts.test.yaml, run by
@@ -120,7 +120,7 @@ groups:
         annotations:
           summary: API availability error budget is burning fast
           description: '{{ $value | humanizePercentage }} of user-facing API requests are failing with 5xx (SLO: 99% succeed over 30 days; this burns 2% or more of the monthly budget per hour).'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-availability-burn-page.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/slo-availability-burn-page.md
       - alert: SLOAvailabilityBurnTicket
         expr: |
           slo:availability_errors:ratio_rate3d > (1 * 0.01)
@@ -133,7 +133,7 @@ groups:
         annotations:
           summary: API availability error budget is burning faster than it refills
           description: '{{ $value | humanizePercentage }} of user-facing API requests failed with 5xx over 3 days (SLO allows 1%).'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-availability-burn-ticket.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/slo-availability-burn-ticket.md
 
       # latency: SLO 95% of chat answers start within 5 s -> budget 0.05
       - alert: SLOLatencyBurnPage
@@ -156,7 +156,7 @@ groups:
         annotations:
           summary: Chat time-to-first-token error budget is burning fast
           description: '{{ $value | humanizePercentage }} of chat answers took more than 5 s to the first token (SLO: 95% within 5 s over 30 days).'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-latency-burn-page.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/slo-latency-burn-page.md
       - alert: SLOLatencyBurnTicket
         expr: |
           slo:latency_slow:ratio_rate3d > (1 * 0.05)
@@ -169,7 +169,7 @@ groups:
         annotations:
           summary: Chat time-to-first-token is slower than the SLO allows
           description: '{{ $value | humanizePercentage }} of chat answers took more than 5 s to the first token over 3 days (SLO allows 5%).'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-latency-burn-ticket.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/slo-latency-burn-ticket.md
 
       # ingest: SLO 99% of finished ingestions succeed -> budget 0.01
       - alert: SLOIngestBurnPage
@@ -192,7 +192,7 @@ groups:
         annotations:
           summary: Document ingestion error budget is burning fast
           description: '{{ $value | humanizePercentage }} of finished ingestions failed (parse errors excluded; SLO: 99% succeed over 30 days).'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-ingest-burn-page.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/slo-ingest-burn-page.md
       - alert: SLOIngestBurnTicket
         expr: |
           slo:ingest_errors:ratio_rate3d > (1 * 0.01)
@@ -205,7 +205,7 @@ groups:
         annotations:
           summary: Document ingestion failures exceed the SLO
           description: '{{ $value | humanizePercentage }} of finished ingestions failed over 3 days (parse errors excluded; SLO allows 1%).'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/slo-ingest-burn-ticket.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/slo-ingest-burn-ticket.md
 
   # Symptom alerts: causes the SLOs see late or not at all (a sources-only answer is a 200).
   - name: docairag-symptoms
@@ -216,9 +216,9 @@ groups:
         labels:
           severity: page
         annotations:
-          summary: Prometheus cannot scrape the DocAIRAG API
+          summary: Prometheus cannot scrape the CiteRoute API
           description: 'The scrape of {{ $labels.instance }} has failed for 5 minutes: the API is down, asleep, or rejecting the metrics token. Every other alert is blind meanwhile.'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/api-target-down.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/api-target-down.md
 
       # Every chat answer is sources-only: the whole LLM chain failed or every circuit is open.
       - alert: LLMAllProvidersDown
@@ -232,7 +232,7 @@ groups:
         annotations:
           summary: No LLM provider is answering; chat returns sources only
           description: 'Sources-only answers or circuit breakers show every LLM provider failing (value {{ $value }}). Users get retrieved passages without a generated answer.'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/llm-all-providers-down.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/llm-all-providers-down.md
 
       # Open more than half of the last 15 minutes (a breaker half-opens to probe, so the
       # gauge flaps while a provider is down).
@@ -244,7 +244,7 @@ groups:
         annotations:
           summary: 'LLM circuit breaker for {{ $labels.provider }} keeps opening'
           description: 'The {{ $labels.provider }} circuit was open {{ $value | humanizePercentage }} of the last 15 minutes; calls fall back to the next provider (slower, other model).'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/llm-circuit-open.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/llm-circuit-open.md
 
       - alert: RAGDegradedAnswersHigh
         expr: |
@@ -260,7 +260,7 @@ groups:
         annotations:
           summary: 'Many chat answers are degraded ({{ $labels.reason }})'
           description: '{{ $value | humanizePercentage }} of chat answers in the last 15 minutes were degraded with reason {{ $labels.reason }} (all_providers_down: sources only; sparse_only: keyword-only retrieval).'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/rag-degraded-answers-high.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/rag-degraded-answers-high.md
 
       # Tasks are waiting and no ingestion run (any outcome) finished for 30 minutes.
       # Needs the worker's metrics on the API's /metrics (PROMETHEUS_MULTIPROC_DIR): without
@@ -276,7 +276,7 @@ groups:
         annotations:
           summary: Ingestion queue is not draining
           description: '{{ $value }} ingestion task(s) are waiting and no ingestion run has finished for 45 minutes: the worker is down or stuck.'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/ingest-queue-stuck.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/ingest-queue-stuck.md
 
       - alert: RateLimitSurge
         expr: sum by (route) (increase(rate_limited_total{job="docairag"}[10m])) > 30
@@ -286,4 +286,4 @@ groups:
         annotations:
           summary: 'Surge of rate-limited requests on the {{ $labels.route }} limit'
           description: '{{ $value | humanize }} requests were rejected with 429 by the {{ $labels.route }} limit in 10 minutes: abuse, a misbehaving client, or a limit set too low.'
-          runbook_url: https://github.com/bhautik7/DocAIRAG/blob/main/docs/runbooks/rate-limit-surge.md
+          runbook_url: https://github.com/bhautik7/CiteRoute/blob/main/docs/runbooks/rate-limit-surge.md

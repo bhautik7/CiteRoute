@@ -17,9 +17,9 @@ load. The answers are still correct, but the product feels broken.
 
 ## Dashboards and queries
 
-- **DocAIRAG / RAG pipeline**: "Stage latency p95" (which stage grew), "Time to first
+- **CiteRoute / RAG pipeline**: "Stage latency p95" (which stage grew), "Time to first
   token by tier", the TTFT heatmap and the retrieve/rerank/generate heatmaps.
-- **DocAIRAG / Routing and cost**: "LLM errors / min", "Fallbacks / min by tier",
+- **CiteRoute / Routing and cost**: "LLM errors / min", "Fallbacks / min by tier",
   "Circuit breaker state". Fallbacks add a full extra attempt to the TTFT.
 - Stage p95 now:
   ```promql

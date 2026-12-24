@@ -1,7 +1,7 @@
 [project]
 name = "docairag-api"
 version = "0.1.0"
-description = "DocAIRAG FastAPI backend"
+description = "CiteRoute FastAPI backend"
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115",

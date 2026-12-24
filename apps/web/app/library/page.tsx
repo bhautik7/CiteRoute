@@ -31,7 +31,7 @@ export default function LibraryPage() {
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
             {owner
               ? "Upload files or add web pages. New documents become searchable once processing finishes."
-              : "The demo uses a fixed sample collection about how DocAIRAG works. It is read-only."}
+              : "The demo uses a fixed sample collection about how CiteRoute works. It is read-only."}
           </p>
         </div>
         <UploadForm role={auth.role} onAdded={reload} />

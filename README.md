@@ -1,7 +1,7 @@
-# DocAIRAG
+# CiteRoute
 
 Document Q&A with retrieval-augmented generation: hybrid retrieval, reranking, cost-aware
-model routing and cited, streamed answers, deployed on free tiers with production-style
+model routing and cited, streamed answers, designed to run on free tiers with production-style
 operations (OpenTelemetry, Prometheus metrics, SLOs, alerts and runbooks).
 
 ## Architecture
@@ -97,7 +97,7 @@ aggregated across visitors. Costs are list-price estimates; the free tiers cost 
 
 ### Demo workspace
 
-`docs/demo-corpus/` holds a small self-written corpus about DocAIRAG's own design (RAG,
+`docs/demo-corpus/` holds a small self-written corpus about CiteRoute's own design (RAG,
 retrieval, RouteLLM routing, resilience, observability). Seed it into the read-only `demo`
 workspace with:
 
@@ -372,7 +372,7 @@ Prometheus scrapes `host.docker.internal:8000/metrics` as job `docairag`, sendin
 token from a compose secret (`METRICS_TOKEN` when `make up-obs` runs; restart the stack
 after changing it). Traces go through the collector to Tempo. In Grafana > Explore >
 Tempo, search `{ name =~ "rag.*" }`. Grafana provisions the Prometheus, Tempo, Loki and
-Alertmanager datasources and the four dashboards (folder "DocAIRAG"). Prometheus
+Alertmanager datasources and the four dashboards (folder "CiteRoute"). Prometheus
 evaluates the rules and sends alerts to the local Alertmanager, whose receivers drop
 notifications (see `infra/alertmanager.yml` to add Discord). Fired alerts show in
 Grafana > Alerting. Loki receives OTLP logs only. The API and worker log JSON to stderr,

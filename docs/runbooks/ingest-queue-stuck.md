@@ -14,7 +14,7 @@ keeps working on the documents already indexed.
 
 ## Dashboards and queries
 
-- **DocAIRAG / Ingestion**: "Queue depth", "Ingestion runs / min by outcome",
+- **CiteRoute / Ingestion**: "Queue depth", "Ingestion runs / min by outcome",
   "Ingestion duration".
 - ```promql
   max(queue_depth{job="docairag"})

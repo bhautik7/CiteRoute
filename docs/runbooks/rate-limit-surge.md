@@ -16,7 +16,7 @@ it, the limits are too low or many users share one IP.
 
 ## Dashboards and queries
 
-- **DocAIRAG / Overview**: "Rate-limited (1h)", "Responses / s by status" (429 band).
+- **CiteRoute / Overview**: "Rate-limited (1h)", "Responses / s by status" (429 band).
 - ```promql
   sum by (route) (increase(rate_limited_total{job="docairag"}[10m]))
   sum by (route, status) (rate(http_requests_total{job="docairag",route=~"/auth/.*|/chat/stream"}[5m]))

@@ -216,7 +216,7 @@ def build_report(mode: str, k: int, results: list[QuestionResult]) -> Report:
 
 
 def format_report(report: Report) -> str:
-    lines = [f"DocAIRAG eval ({report.mode}): {report.questions} golden questions"]
+    lines = [f"CiteRoute eval ({report.mode}): {report.questions} golden questions"]
     lines.append(
         "retrieval: "
         + "  ".join(f"hit-rate{n}={v:.3f}" for n, v in report.hit_rate.items())

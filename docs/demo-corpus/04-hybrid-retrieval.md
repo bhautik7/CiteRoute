@@ -1,6 +1,6 @@
 # Hybrid Retrieval
 
-DocAIRAG retrieves passages with hybrid search: it combines dense semantic vectors with sparse keyword vectors and fuses the two rankings.
+CiteRoute retrieves passages with hybrid search: it combines dense semantic vectors with sparse keyword vectors and fuses the two rankings.
 
 ## Dense vectors
 

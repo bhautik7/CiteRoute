@@ -6,7 +6,7 @@ import { WebVitals } from "@/components/WebVitals";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "DocAIRAG",
+  title: "CiteRoute",
   description: "Ask questions about your documents, with cited sources.",
 };
 

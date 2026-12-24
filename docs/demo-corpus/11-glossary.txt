@@ -1,6 +1,6 @@
-DocAIRAG Glossary
+CiteRoute Glossary
 
-Short definitions of terms used throughout the DocAIRAG documentation.
+Short definitions of terms used throughout the CiteRoute documentation.
 
 Retrieval-augmented generation (RAG): answering a question by first retrieving relevant passages from a document collection and then asking a language model to answer using only those passages, with citations.
 
@@ -16,7 +16,7 @@ Hybrid search: running dense and sparse search together and combining their rank
 
 Reciprocal Rank Fusion (RRF): a way to merge ranked lists by summing 1 / (k + rank) for each item. It uses ranks only, so it does not need comparable scores.
 
-Reranker: a model that scores a question and a passage together. DocAIRAG tries Cohere Rerank, then a local cross-encoder, then a lexical scorer.
+Reranker: a model that scores a question and a passage together. CiteRoute tries Cohere Rerank, then a local cross-encoder, then a lexical scorer.
 
 Strong tier and weak tier: the two groups of language models. The strong tier is more capable and more expensive; the weak tier is faster and cheaper.
 

@@ -15,7 +15,7 @@ SLO and symptom alerts all depend on these metrics.
 
 ## Dashboards and queries
 
-- **DocAIRAG / Overview**: the "Scrape" stat. When it is DOWN, every other panel goes
+- **CiteRoute / Overview**: the "Scrape" stat. When it is DOWN, every other panel goes
   stale.
 - The scrape error: Prometheus > Status > Targets (local: http://localhost:9190/targets),
   or the Grafana Cloud integration's status page.

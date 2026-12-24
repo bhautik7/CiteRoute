@@ -1,4 +1,4 @@
-# DocAIRAG – Design Spec
+# CiteRoute – Design Spec
 
 Date: 2026-10-29 · Status: draft for review
 

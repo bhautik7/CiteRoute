@@ -1,8 +1,8 @@
 # Service level objectives
 
-DocAIRAG has three SLOs, each measured over a rolling 30-day window from the Prometheus
+CiteRoute has three SLOs, each measured over a rolling 30-day window from the Prometheus
 metrics in `apps/api/app/metrics.py`. The recording rules and alerts are in
-`infra/grafana/alerts.yaml`, the SLO panels are at the top of the **DocAIRAG / Overview**
+`infra/grafana/alerts.yaml`, the SLO panels are at the top of the **CiteRoute / Overview**
 dashboard, and every alert has a runbook in `docs/runbooks/`.
 
 | SLO | Objective (30 days) | Error budget |
@@ -158,7 +158,7 @@ The error-ratio thresholds follow from `burn rate * budget`:
   100%, so the page fires after about 9 minutes plus the 2-minute `for`. A 20% error rate
   takes 0.144 / 0.2 * 60 = about 43 minutes on the 1-hour window. Burns slower than 6x
   are left to the ticket.
-- **Event floors.** DocAIRAG is a low-traffic demo, and the ratio of a handful of
+- **Event floors.** CiteRoute is a low-traffic demo, and the ratio of a handful of
   requests is noise: two failures out of five requests is "40% errors". Each window pair
   needs a minimum number of events in its long window before it can alert:
   availability 20 per 1 h, 50 per 6 h and 100 per 3 d; latency 10, 30 and 50; ingest 10,

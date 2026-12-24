@@ -18,7 +18,7 @@ pages.
 
 ## Dashboards and queries
 
-- **DocAIRAG / Routing and cost**: "Circuit breaker state", "LLM errors / min by
+- **CiteRoute / Routing and cost**: "Circuit breaker state", "LLM errors / min by
   provider and kind", "Fallbacks / min by tier", and tokens by model (which models are
   serving now).
 - ```promql
