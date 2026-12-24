@@ -1,8 +1,8 @@
 {
   "id": null,
   "uid": "docairag-overview",
-  "title": "DocAIRAG / Overview",
-  "description": "SLOs, RED metrics and health of the DocAIRAG API.",
+  "title": "CiteRoute / Overview",
+  "description": "SLOs, RED metrics and health of the CiteRoute API.",
   "tags": [
     "docairag"
   ],
@@ -45,7 +45,7 @@
       "asDropdown": false,
       "includeVars": true,
       "keepTime": true,
-      "title": "DocAIRAG",
+      "title": "CiteRoute",
       "icon": "external link",
       "targetBlank": false,
       "tooltip": "",

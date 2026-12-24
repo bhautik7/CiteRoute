@@ -23,7 +23,7 @@ at least 5 answers. The `reason` label says which degradation:
 
 ## Dashboards and queries
 
-- **DocAIRAG / RAG pipeline**: "Degraded answers by reason", "Degraded share of chat
+- **CiteRoute / RAG pipeline**: "Degraded answers by reason", "Degraded share of chat
   answers", "Query-embedding cache hit ratio".
 - ```promql
   sum by (reason) (increase(rag_degraded_total{job="docairag"}[15m]))

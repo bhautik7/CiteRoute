@@ -1,6 +1,6 @@
 # Model Routing with RouteLLM
 
-Not every question needs the most capable model. "What port does Qdrant use?" can be answered by a small, fast model; "Compare the trade-offs of the two retry strategies across all documents" benefits from a stronger one. DocAIRAG routes each question to one of two tiers to balance answer quality against cost and latency.
+Not every question needs the most capable model. "What port does Qdrant use?" can be answered by a small, fast model; "Compare the trade-offs of the two retry strategies across all documents" benefits from a stronger one. CiteRoute routes each question to one of two tiers to balance answer quality against cost and latency.
 
 ## The two tiers
 
@@ -9,11 +9,11 @@ Not every question needs the most capable model. "What port does Qdrant use?" ca
 
 ## The RouteLLM contract
 
-RouteLLM, an open-source project from LMSYS, frames routing as a prediction problem. A router gives each query a score: the probability that the strong model's answer would beat the weak model's answer, sometimes called the strong win rate. A threshold turns the score into a decision: if the score is greater than or equal to the threshold, the strong tier is used. DocAIRAG keeps exactly this contract, with a default threshold of **0.5** (`ROUTER_THRESHOLD`). Raising the threshold sends fewer questions to the strong tier and lowers cost.
+RouteLLM, an open-source project from LMSYS, frames routing as a prediction problem. A router gives each query a score: the probability that the strong model's answer would beat the weak model's answer, sometimes called the strong win rate. A threshold turns the score into a decision: if the score is greater than or equal to the threshold, the strong tier is used. CiteRoute keeps exactly this contract, with a default threshold of **0.5** (`ROUTER_THRESHOLD`). Raising the threshold sends fewer questions to the strong tier and lowers cost.
 
 ## Router backends
 
-DocAIRAG supports two scorers behind the same interface:
+CiteRoute supports two scorers behind the same interface:
 
 - **Heuristic scorer (default).** A pure-Python approximation of the strong win rate that needs no extra dependencies. Longer questions, multi-part questions, code or math keywords, requests to compare, analyse or synthesise, and retrieved context that spans many documents or covers few of the query's terms all push the score up.
 - **RouteLLM scorer (optional).** Wraps the real RouteLLM controller with the matrix-factorisation (`mf`) router. It is enabled with `ROUTER_BACKEND=routellm` when the package is installed.

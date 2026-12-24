@@ -16,7 +16,7 @@ monthly SLO is at risk, and the leak can hide a bug that gets worse.
 
 ## Dashboards and queries
 
-- **DocAIRAG / Overview**: "Availability budget left", "5xx error ratio" with a 7-day
+- **CiteRoute / Overview**: "Availability budget left", "5xx error ratio" with a 7-day
   time range.
 - Top failing routes over 3 days:
   ```promql

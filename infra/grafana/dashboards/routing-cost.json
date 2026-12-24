@@ -1,7 +1,7 @@
 {
   "id": null,
   "uid": "docairag-routing-cost",
-  "title": "DocAIRAG / Routing and cost",
+  "title": "CiteRoute / Routing and cost",
   "description": "Router tier split, estimated cost and savings vs an all-strong baseline, tokens, LLM errors, fallbacks and circuit state.",
   "tags": [
     "docairag"
@@ -45,7 +45,7 @@
       "asDropdown": false,
       "includeVars": true,
       "keepTime": true,
-      "title": "DocAIRAG",
+      "title": "CiteRoute",
       "icon": "external link",
       "targetBlank": false,
       "tooltip": "",

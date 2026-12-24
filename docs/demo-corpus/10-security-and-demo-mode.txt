@@ -1,6 +1,6 @@
 Security and Demo Mode
 
-DocAIRAG serves two audiences from one deployment: a single owner with a private knowledge base, and anonymous visitors who try a read-only demo. This guide explains how the two are kept apart and how the API protects itself.
+CiteRoute serves two audiences from one deployment: a single owner with a private knowledge base, and anonymous visitors who try a read-only demo. This guide explains how the two are kept apart and how the API protects itself.
 
 Roles and tokens
 

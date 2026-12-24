@@ -59,7 +59,7 @@ export default function LoginPage() {
   return (
     <main className="flex min-h-dvh items-center justify-center px-4">
       <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-        <h1 className="text-xl font-semibold">DocAIRAG</h1>
+        <h1 className="text-xl font-semibold">CiteRoute</h1>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
           Ask questions about documents and get answers with cited sources.
         </p>

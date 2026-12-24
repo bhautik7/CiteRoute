@@ -16,9 +16,9 @@ see this, because the requests succeed, so this alert is the only page for it.
 
 ## Dashboards and queries
 
-- **DocAIRAG / Routing and cost**: "LLM errors / min by provider and kind", "Circuit
+- **CiteRoute / Routing and cost**: "LLM errors / min by provider and kind", "Circuit
   breaker state", "Fallbacks / min by tier".
-- **DocAIRAG / RAG pipeline**: "Degraded answers by reason".
+- **CiteRoute / RAG pipeline**: "Degraded answers by reason".
 - Error kinds right now:
   ```promql
   sum by (provider, kind) (increase(llm_errors_total{job="docairag"}[10m]))

@@ -1,6 +1,6 @@
 # Deployment
 
-DocAIRAG runs entirely on free tiers:
+CiteRoute runs entirely on free tiers:
 
 | Piece | Service | What runs there |
 | --- | --- | --- |

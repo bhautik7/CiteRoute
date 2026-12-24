@@ -7,7 +7,7 @@ runbooks are in `docs/runbooks/`.
 
 ## Severity levels
 
-DocAIRAG has one on-call (the owner), so severity sets urgency and paperwork, not who
+CiteRoute has one on-call (the owner), so severity sets urgency and paperwork, not who
 gets woken up.
 
 | Level | Definition | Examples | Response | Postmortem |

@@ -1,7 +1,7 @@
 {
   "id": null,
   "uid": "docairag-rag-pipeline",
-  "title": "DocAIRAG / RAG pipeline",
+  "title": "CiteRoute / RAG pipeline",
   "description": "Per-stage latency, time to first token, degraded answers, cache and traces.",
   "tags": [
     "docairag"
@@ -45,7 +45,7 @@
       "asDropdown": false,
       "includeVars": true,
       "keepTime": true,
-      "title": "DocAIRAG",
+      "title": "CiteRoute",
       "icon": "external link",
       "targetBlank": false,
       "tooltip": "",

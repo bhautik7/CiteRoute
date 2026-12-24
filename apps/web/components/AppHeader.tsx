@@ -21,7 +21,7 @@ export default function AppHeader({ role, current, onSignOut }: Props) {
   return (
     <header className="flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-950">
       <div className="flex items-center gap-4">
-        <span className="hidden text-base font-semibold sm:inline">DocAIRAG</span>
+        <span className="hidden text-base font-semibold sm:inline">CiteRoute</span>
         <nav aria-label="Main" className="flex items-center gap-1 text-sm">
           {NAV.map((item) => (
             <Link

@@ -17,7 +17,7 @@ is missed.
 
 ## Dashboards and queries
 
-- **DocAIRAG / Overview**: "5xx error ratio" (by route), "Responses / s by status",
+- **CiteRoute / Overview**: "5xx error ratio" (by route), "Responses / s by status",
   "Availability budget left".
 - Which routes fail:
   ```promql

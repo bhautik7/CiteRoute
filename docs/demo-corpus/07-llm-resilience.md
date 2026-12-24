@@ -1,6 +1,6 @@
 # Resilient LLM Calls
 
-Free-tier LLM providers are rate limited and occasionally unavailable. DocAIRAG's LLM client is built so that one provider failing does not take the chat down.
+Free-tier LLM providers are rate limited and occasionally unavailable. CiteRoute's LLM client is built so that one provider failing does not take the chat down.
 
 ## Fallback chains
 

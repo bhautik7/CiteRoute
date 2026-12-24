@@ -23,7 +23,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if settings.app_env != "test":  # tests keep pytest's own log capture and format
         configure_logging(SERVICE_NAME)
     telemetry.setup_telemetry(SERVICE_NAME)  # no-op without an OTLP endpoint
-    application = FastAPI(title="DocAIRAG API", lifespan=lifespan)
+    application = FastAPI(title="CiteRoute API", lifespan=lifespan)
     # Explicit origins only (no wildcard). Auth is a bearer header, not cookies.
     application.add_middleware(
         CORSMiddleware,

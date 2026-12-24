@@ -31,7 +31,7 @@ REWRITE_MAX_CHARS = 300
 REWRITE_HISTORY_MESSAGES = 4
 REWRITE_HISTORY_CHARS = 400
 
-SYSTEM_PROMPT = """You are DocAIRAG, an assistant that answers questions using only the \
+SYSTEM_PROMPT = """You are CiteRoute, an assistant that answers questions using only the \
 numbered sources provided in the user's message.
 
 Rules:

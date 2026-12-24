@@ -14,7 +14,7 @@ Some uploads quietly end in `failed`. Each one is a document missing from search
 
 ## Dashboards and queries
 
-- **DocAIRAG / Ingestion** with a 7-day range: "Failures by reason", "Success (time
+- **CiteRoute / Ingestion** with a 7-day range: "Failures by reason", "Success (time
   range)".
 - ```promql
   sum by (reason) (increase(ingest_failures_total{job="docairag"}[3d]))

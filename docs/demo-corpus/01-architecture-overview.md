@@ -1,6 +1,6 @@
-# DocAIRAG Architecture Overview
+# CiteRoute Architecture Overview
 
-DocAIRAG is a document question-answering system built on retrieval-augmented generation (RAG). Users upload documents or submit URLs, ask questions in a chat interface, and receive streamed answers that cite the exact passages they were drawn from.
+CiteRoute is a document question-answering system built on retrieval-augmented generation (RAG). Users upload documents or submit URLs, ask questions in a chat interface, and receive streamed answers that cite the exact passages they were drawn from.
 
 ## Components
 
@@ -29,4 +29,4 @@ Every document carries a workspace tag. There are two workspaces: `owner`, the p
 
 ## Design goals
 
-DocAIRAG is designed to run entirely on free cloud tiers while still behaving like a production service: it degrades gracefully when an external provider fails, it records which model answered each question and what it cost, and it is instrumented with traces and metrics.
+CiteRoute is designed to run entirely on free cloud tiers while still behaving like a production service: it degrades gracefully when an external provider fails, it records which model answered each question and what it cost, and it is instrumented with traces and metrics.

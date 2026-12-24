@@ -16,7 +16,7 @@ The owner's knowledge base is incomplete, and demo seeding may fail.
 
 ## Dashboards and queries
 
-- **DocAIRAG / Ingestion**: "Failures by reason", "Ingestion runs / min by outcome",
+- **CiteRoute / Ingestion**: "Failures by reason", "Ingestion runs / min by outcome",
   "Success (time range)".
 - Failures by reason:
   ```promql
